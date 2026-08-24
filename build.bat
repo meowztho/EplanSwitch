@@ -3,7 +3,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 echo ============================================================
-echo  ePlan Switch v1.9.0 - EXE Build
+echo  ePlan Switch v1.9.1 - EXE Build
 echo ============================================================
 
 echo.
@@ -16,18 +16,18 @@ if errorlevel 1 (
 )
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [1/5] Virtuelle Umgebung wird erstellt...
+    echo [1/6] Virtuelle Umgebung wird erstellt...
     py -3 -m venv .venv
     if errorlevel 1 goto :error
 ) else (
-    echo [1/5] Virtuelle Umgebung ist bereits vorhanden.
+    echo [1/6] Virtuelle Umgebung ist bereits vorhanden.
 )
 
-echo [2/5] pip wird aktualisiert...
+echo [2/6] pip wird aktualisiert...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip
 if errorlevel 1 goto :error
 
-echo [3/5] Abhaengigkeiten werden installiert...
+echo [3/6] Abhaengigkeiten werden installiert...
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto :error
 
@@ -42,13 +42,17 @@ if exist "logo.ico" (
     echo Kein logo.ico oder logo.png gefunden. Es wird das Standard-EXE-Icon verwendet.
 )
 
-echo [4/5] Alte Build-Dateien werden entfernt...
+echo [4/6] Release-Dateien werden geprueft...
+".venv\Scripts\python.exe" "validate_release.py"
+if errorlevel 1 goto :error
+
+echo [5/6] Alte Build-Dateien werden entfernt...
 if exist "build" rmdir /s /q "build"
 if exist "dist" rmdir /s /q "dist"
 if exist "Energieplan-Umschalter.spec" del /q "Energieplan-Umschalter.spec"
 if exist "ePlan-Switch.spec" del /q "ePlan-Switch.spec"
 
-echo [5/5] EXE wird gebaut...
+echo [6/6] EXE wird gebaut...
 ".venv\Scripts\python.exe" -m PyInstaller ^
     --noconfirm ^
     --clean ^

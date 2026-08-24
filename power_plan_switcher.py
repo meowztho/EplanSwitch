@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import fnmatch
 from functools import partial
+import hashlib
 import json
 import logging
 import os
@@ -25,8 +26,11 @@ import pystray
 
 
 APP_NAME = "ePlan Switch"
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
+CONFIG_SCHEMA_VERSION = 8
+RUNTIME_STATE_SCHEMA_VERSION = 1
 CONFIG_FILE_NAME = "config.json"
+RUNTIME_STATE_FILE_NAME = "state.json"
 LOG_FILE_NAME = "energieplan-umschalter.log"
 MUTEX_NAME = "Local\\Energieplan-Umschalter-6D7F0D5E"
 AUTOSTART_REGISTRY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -311,12 +315,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "open_folder": "Programmordner öffnen",
         "exit": "Beenden",
         "version": "Version {version}",
-        "active_profile_tray": "Aktiv: {name}",
-        "active_profile_unknown": "Nicht erkannt",
+        "active_profile_tray": "ePlan-Profil: {name}",
+        "active_profile_unknown": "Unbekannt",
+        "active_profile_degraded": "{name} (teilweise angewendet)",
         "already_running": "ePlan Switch läuft bereits.",
         "hotkey_unknown": "Unbekannte Taste: {key}",
         "hotkey_failed": "{hotkey} konnte nicht registriert werden (Windows-Fehler {code}). Öffne die Konfiguration und wähle eine andere Kombination.",
         "profile_plan_missing": "Der Windows-Energieplan für '{name}' wurde nicht gefunden. Öffne die Energieplan-Verwaltung und installiere einen fehlenden Standardplan oder wähle einen vorhandenen Plan aus.",
+        "profile_plan_ambiguous": "Für '{name}' passen mehrere Windows-Energiepläne zum gespeicherten Namen. Wähle den gewünschten Plan im Profil erneut aus.",
+        "config_future_version": "Diese config.json verwendet Schema-Version {found}, diese ePlan-Switch-Version unterstützt nur bis {supported}. Die Datei wurde nicht verändert.",
         "invalid_profiles": "Unter 'profiles' muss mindestens ein Profil vorhanden sein.",
         "invalid_toggle": "Mindestens ein Profil muss für den Hotkey aktiviert sein.",
         "invalid_profile_ref": "Das Profil '{profile}' existiert nicht.",
@@ -518,12 +525,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "open_folder": "Open application folder",
         "exit": "Exit",
         "version": "Version {version}",
-        "active_profile_tray": "Active: {name}",
-        "active_profile_unknown": "Not detected",
+        "active_profile_tray": "ePlan profile: {name}",
+        "active_profile_unknown": "Unknown",
+        "active_profile_degraded": "{name} (partially applied)",
         "already_running": "The power plan switcher is already running.",
         "hotkey_unknown": "Unknown key: {key}",
         "hotkey_failed": "{hotkey} could not be registered (Windows error {code}). Open the configuration and choose another combination.",
         "profile_plan_missing": "The Windows power plan for '{name}' was not found. Open Power plans and install a missing standard plan or select an installed plan.",
+        "profile_plan_ambiguous": "More than one Windows power plan matches the saved name for '{name}'. Select the intended plan again in the profile.",
+        "config_future_version": "This config.json uses schema version {found}, but this ePlan Switch version supports only up to {supported}. The file was not changed.",
         "invalid_profiles": "At least one profile is required under 'profiles'.",
         "invalid_toggle": "At least one profile must be enabled for the hotkey.",
         "invalid_profile_ref": "Profile '{profile}' does not exist.",
@@ -723,6 +733,7 @@ def application_directory() -> Path:
 
 APP_DIR = application_directory()
 CONFIG_PATH = APP_DIR / CONFIG_FILE_NAME
+RUNTIME_STATE_PATH = APP_DIR / RUNTIME_STATE_FILE_NAME
 LOG_PATH = APP_DIR / LOG_FILE_NAME
 
 logging.basicConfig(
@@ -789,6 +800,67 @@ def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+class UnsupportedConfigVersionError(ValueError):
+    pass
+
+
+def load_runtime_state() -> dict[str, Any]:
+    if not RUNTIME_STATE_PATH.exists():
+        return {}
+    try:
+        state = json.loads(RUNTIME_STATE_PATH.read_text(encoding="utf-8-sig"))
+        if not isinstance(state, dict):
+            return {}
+        if int(state.get("schema_version", 0)) != RUNTIME_STATE_SCHEMA_VERSION:
+            return {}
+        return state
+    except Exception:
+        LOGGER.warning("Ignoring invalid runtime state file", exc_info=True)
+        return {}
+
+
+def profile_runtime_fingerprint(
+    profile: dict[str, Any],
+    plan_guid: str,
+    config: dict[str, Any] | None = None,
+) -> str:
+    payload = {
+        "plan_guid": plan_guid.lower(),
+        "settings": profile.get("settings", {}),
+        "auto_apply_efficiency_class_1": bool(
+            (config or {}).get("app", {}).get("cpu_compatibility", {}).get(
+                "auto_apply_efficiency_class_1", True
+            )
+        ),
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def save_runtime_state(
+    profile_id: str,
+    plan_guid: str,
+    apply_status: str,
+    profile_fingerprint: str,
+) -> None:
+    state = {
+        "schema_version": RUNTIME_STATE_SCHEMA_VERSION,
+        "active_profile_id": profile_id,
+        "windows_plan_guid": plan_guid.lower(),
+        "apply_status": apply_status,
+        "profile_fingerprint": profile_fingerprint,
+        "updated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    write_json_atomic(RUNTIME_STATE_PATH, state)
+
+
+def clear_runtime_state() -> None:
+    try:
+        RUNTIME_STATE_PATH.unlink(missing_ok=True)
+    except OSError:
+        LOGGER.warning("Could not remove runtime state file", exc_info=True)
+
+
 def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
     """Migrate older configs without silently enabling newly added CPU tweaks."""
     migrated = deep_copy_json(raw)
@@ -796,6 +868,15 @@ def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
         schema_version = int(migrated.get("schema_version", 1))
     except (TypeError, ValueError):
         schema_version = 1
+    if schema_version > CONFIG_SCHEMA_VERSION:
+        raise UnsupportedConfigVersionError(
+            translate(
+                migrated,
+                "config_future_version",
+                found=schema_version,
+                supported=CONFIG_SCHEMA_VERSION,
+            )
+        )
 
     app_config = migrated.setdefault("app", {})
     app_config.setdefault("cpu_compatibility", {})
@@ -883,7 +964,7 @@ def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
     dynamic_switch.pop("active_profile_id", None)
     dynamic_switch.pop("idle_profile_id", None)
     dynamic_switch.pop("idle_minutes", None)
-    migrated["schema_version"] = 8
+    migrated["schema_version"] = CONFIG_SCHEMA_VERSION
     return migrated
 
 def load_or_create_config() -> dict[str, Any]:
@@ -898,9 +979,11 @@ def load_or_create_config() -> dict[str, Any]:
             merged["profiles"] = deep_copy_json(migrated["profiles"])
         merged.setdefault("app", {})["profile_order"] = ordered_profile_ids(migrated)
         merged["app"].pop("toggle_profiles", None)
-        merged["schema_version"] = 8
+        merged["schema_version"] = CONFIG_SCHEMA_VERSION
         validate_config(merged)
         return merged
+    except UnsupportedConfigVersionError:
+        raise
     except Exception as exc:
         fallback = deep_copy_json(DEFAULT_CONFIG)
         timestamp = time.strftime("%Y%m%d-%H%M%S")
@@ -1249,10 +1332,10 @@ def standard_scheme_match(scheme_key: str, plans: list[dict[str, Any]]) -> dict[
     for plan in plans:
         if plan["guid"] == scheme["guid"]:
             return plan
-    aliases = [alias.casefold() for alias in scheme["aliases"]]
+    aliases = {alias.casefold() for alias in scheme["aliases"]}
     for plan in plans:
-        name = plan["name"].casefold()
-        if any(alias in name for alias in aliases):
+        name = plan["name"].strip().casefold()
+        if name in aliases:
             return plan
     return None
 
@@ -1292,10 +1375,24 @@ def resolve_plan_guid(profile: dict[str, Any], plans: list[dict[str, Any]], conf
             if plan["guid"] == configured_guid:
                 return configured_guid
     aliases = [str(alias).strip().casefold() for alias in plan_config.get("name_contains", []) if str(alias).strip()]
-    for alias in aliases:
-        for plan in plans:
-            if alias in plan["name"].casefold():
-                return plan["guid"]
+    matching_guids = {
+        plan["guid"]
+        for alias in aliases
+        for plan in plans
+        if alias in plan["name"].casefold()
+    }
+    if len(matching_guids) == 1:
+        resolved_guid = next(iter(matching_guids))
+        LOGGER.info(
+            "Resolved missing configured plan for %s by unique name fallback: %s",
+            profile.get("display_name", "Unknown"),
+            resolved_guid,
+        )
+        return resolved_guid
+    if len(matching_guids) > 1:
+        raise RuntimeError(
+            translate(config, "profile_plan_ambiguous", name=profile.get("display_name", "Unknown"))
+        )
     raise RuntimeError(
         translate(config, "profile_plan_missing", name=profile.get("display_name", "Unknown"))
     )
@@ -2448,6 +2545,7 @@ class ConfigEditor:
         try:
             plan = self._selected_plan()
             run_powercfg(["/setactive", plan["guid"]])
+            self.app.invalidate_active_profile_state(update_tray=True)
             self.app.show_popup(self.t("plan_activated", name=plan["name"]))
             self.refresh_plan_views()
         except Exception as exc:
@@ -2528,7 +2626,7 @@ class ConfigEditor:
         try:
             selected_profile_id = self._selected_profile_id()
             config = deep_copy_json(self.app.config)
-            config["schema_version"] = 8
+            config["schema_version"] = CONFIG_SCHEMA_VERSION
             config["profiles"] = deep_copy_json(self.working_profiles)
             language_map = self.variables["language_map"]  # type: ignore[assignment]
             language_display = str(self.variables["language"].get())
@@ -3224,6 +3322,8 @@ class PowerPlanSwitcherApp:
         self.popup_after_ids: list[str] = []
         self.is_switching = False
         self.last_applied_profile_id: str | None = None
+        self.last_applied_plan_guid: str | None = None
+        self.last_apply_status: str | None = None
         self.dynamic_state: str | None = None
         self.dynamic_candidate_state: str | None = None
         self.dynamic_candidate_since: float | None = None
@@ -3235,6 +3335,7 @@ class PowerPlanSwitcherApp:
         self.mutex_handle = create_mutex_or_exit(self.config)
 
         self.reload_config(show_confirmation=False, initial=True)
+        self._restore_runtime_profile_state()
         self._start_tray_icon()
         self._start_hotkey()
         self.root.after(ACTION_QUEUE_POLL_MS, self._process_action_queue)
@@ -3287,33 +3388,79 @@ class PowerPlanSwitcherApp:
                 self.show_popup(self.t("error", error=exc), error=True)
             return []
 
-    def _detect_active_profile_id(self) -> str | None:
+    def _restore_runtime_profile_state(self) -> None:
+        self.last_applied_profile_id = None
+        self.last_applied_plan_guid = None
+        self.last_apply_status = None
+        state = load_runtime_state()
+        profile_id = str(state.get("active_profile_id") or "")
+        plan_guid = str(state.get("windows_plan_guid") or "").lower()
+        if not profile_id or profile_id not in self.config.get("profiles", {}) or not plan_guid:
+            return
+        profile = self.config["profiles"][profile_id]
         try:
-            active_guid = get_active_plan_guid()
             plans = list_power_plans()
-            candidates = ordered_profile_ids(self.config, enabled_only=False)
-            if self.last_applied_profile_id in candidates:
-                candidates.remove(self.last_applied_profile_id)
-                candidates.insert(0, self.last_applied_profile_id)
-            for profile_id in candidates:
-                profile = self.config.get("profiles", {}).get(profile_id)
-                if not isinstance(profile, dict):
-                    continue
-                try:
-                    if resolve_plan_guid(profile, plans, self.config) == active_guid:
-                        return profile_id
-                except Exception:
-                    continue
+            if resolve_plan_guid(profile, plans, self.config) != plan_guid:
+                clear_runtime_state()
+                return
+            if get_active_plan_guid() != plan_guid:
+                clear_runtime_state()
+                return
         except Exception:
-            LOGGER.debug("Could not detect active profile for tray", exc_info=True)
-        return self.last_applied_profile_id if self.last_applied_profile_id in self.config.get("profiles", {}) else None
+            LOGGER.debug("Could not verify persisted runtime profile state", exc_info=True)
+            return
+        saved_fingerprint = str(state.get("profile_fingerprint") or "")
+        if saved_fingerprint and saved_fingerprint != profile_runtime_fingerprint(profile, plan_guid, self.config):
+            clear_runtime_state()
+            return
+        self.last_applied_profile_id = profile_id
+        self.last_applied_plan_guid = plan_guid
+        self.last_apply_status = str(state.get("apply_status") or "success")
+
+    def _persist_runtime_profile_state(self) -> None:
+        if self.last_applied_profile_id and self.last_applied_plan_guid:
+            profile = self.config.get("profiles", {}).get(self.last_applied_profile_id)
+            if not isinstance(profile, dict):
+                return
+            save_runtime_state(
+                self.last_applied_profile_id,
+                self.last_applied_plan_guid,
+                self.last_apply_status or "success",
+                profile_runtime_fingerprint(profile, self.last_applied_plan_guid, self.config),
+            )
+
+    def invalidate_active_profile_state(self, update_tray: bool = True) -> None:
+        self.last_applied_profile_id = None
+        self.last_applied_plan_guid = None
+        self.last_apply_status = None
+        clear_runtime_state()
+        if update_tray and self.tray_icon is not None:
+            self._update_tray_status(rebuild_menu=True)
+
+    def _detect_active_profile_id(self) -> str | None:
+        profile_id = self.last_applied_profile_id
+        if profile_id not in self.config.get("profiles", {}):
+            return None
+        if not self.last_applied_plan_guid:
+            return None
+        try:
+            if get_active_plan_guid() != self.last_applied_plan_guid:
+                self.invalidate_active_profile_state(update_tray=False)
+                return None
+        except Exception:
+            LOGGER.debug("Could not verify active profile for tray", exc_info=True)
+            return None
+        return profile_id
 
     def _active_profile_name(self) -> str:
         profile_id = self._detect_active_profile_id()
         if profile_id is None:
             return self.t("active_profile_unknown")
         profile = self.config.get("profiles", {}).get(profile_id, {})
-        return str(profile.get("display_name", profile_id))
+        name = str(profile.get("display_name", profile_id))
+        if self.last_apply_status == "degraded":
+            return self.t("active_profile_degraded", name=name)
+        return name
 
     def _tray_title(self) -> str:
         text = f"{APP_NAME} - {self.t('active_profile_tray', name=self._active_profile_name())}"
@@ -3620,6 +3767,8 @@ class PowerPlanSwitcherApp:
             self.config = load_or_create_config()
             validate_config(self.config)
             self.config["app"]["autostart"] = is_autostart_enabled()
+            if not initial:
+                self._restore_runtime_profile_state()
             self._reset_dynamic_state()
             self._cancel_dynamic_check()
             if self.config["app"]["autostart"]:
@@ -3635,6 +3784,10 @@ class PowerPlanSwitcherApp:
                 self._schedule_dynamic_check(250)
             if show_confirmation:
                 self.show_popup(self.t("config_reloaded"))
+        except UnsupportedConfigVersionError as exc:
+            if initial:
+                raise
+            self.root.after(100, lambda: messagebox.showerror(APP_NAME, str(exc)))
         except ValueError as exc:
             self.config = deep_copy_json(DEFAULT_CONFIG)
             self.root.after(100, lambda: messagebox.showwarning(APP_NAME, str(exc)))
@@ -3665,7 +3818,6 @@ class PowerPlanSwitcherApp:
                 raise ValueError(self.t("at_least_one_enabled"))
 
             plans = list_power_plans()
-            active_guid = get_active_plan_guid()
             available: list[tuple[str, str]] = []
             for profile_id in enabled_ids:
                 try:
@@ -3678,14 +3830,9 @@ class PowerPlanSwitcherApp:
                 raise RuntimeError(self.t("no_plans"))
 
             current_index = -1
-            if self.last_applied_profile_id is not None:
-                for index, (profile_id, guid) in enumerate(available):
-                    if profile_id == self.last_applied_profile_id and guid == active_guid:
-                        current_index = index
-                        break
-            if current_index < 0:
-                for index, (_profile_id, guid) in enumerate(available):
-                    if guid == active_guid:
+            if self._detect_active_profile_id() is not None:
+                for index, (profile_id, _guid) in enumerate(available):
+                    if profile_id == self.last_applied_profile_id:
                         current_index = index
                         break
 
@@ -3708,9 +3855,14 @@ class PowerPlanSwitcherApp:
             display_name = profile.get("display_name", profile_id)
             if warnings:
                 self.show_popup(self.t("profile_warning", name=display_name, count=len(warnings)), error=True)
+                apply_status = "degraded"
             else:
                 self.show_popup(self.t("profile_active", name=display_name))
+                apply_status = "success"
             self.last_applied_profile_id = profile_id
+            self.last_applied_plan_guid = plan_guid
+            self.last_apply_status = apply_status
+            self._persist_runtime_profile_state()
             self._update_tray_status(rebuild_menu=True)
             dynamic = self.config.get("app", {}).get("dynamic_switch", {})
             if (
@@ -3730,13 +3882,42 @@ class PowerPlanSwitcherApp:
 
     def _apply_active_profile_settings_only(self) -> None:
         try:
+            profile_id = self._detect_active_profile_id()
             active_guid = get_active_plan_guid()
-            plans = list_power_plans()
-            for profile_id in ordered_profile_ids(self.config, enabled_only=True):
-                profile = self.config["profiles"][profile_id]
-                if resolve_plan_guid(profile, plans, self.config) == active_guid:
-                    apply_profile_settings(active_guid, profile.get("settings", {}), self.config)
+            if profile_id is None:
+                # One-time/legacy recovery only: infer a profile from the active
+                # Windows plan only when exactly one ePlan profile maps to it.
+                plans = list_power_plans()
+                matches: list[str] = []
+                for candidate_id in ordered_profile_ids(self.config, enabled_only=False):
+                    profile = self.config["profiles"].get(candidate_id)
+                    if not isinstance(profile, dict):
+                        continue
+                    try:
+                        if resolve_plan_guid(profile, plans, self.config) == active_guid:
+                            matches.append(candidate_id)
+                    except Exception:
+                        continue
+                if len(matches) != 1:
+                    LOGGER.info(
+                        "No unambiguous ePlan profile to reapply at startup (matches=%s)",
+                        matches,
+                    )
                     return
+                profile_id = matches[0]
+                self.last_applied_profile_id = profile_id
+                self.last_applied_plan_guid = active_guid
+            if not self.last_applied_plan_guid:
+                return
+            profile = self.config["profiles"][profile_id]
+            warnings = apply_profile_settings(
+                self.last_applied_plan_guid,
+                profile.get("settings", {}),
+                self.config,
+            )
+            self.last_apply_status = "degraded" if warnings else "success"
+            self._persist_runtime_profile_state()
+            self._update_tray_status(rebuild_menu=True)
         except Exception:
             LOGGER.exception("Could not reapply active profile settings")
 
