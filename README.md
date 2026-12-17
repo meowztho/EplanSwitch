@@ -1,133 +1,107 @@
-# ePlan Switch 1.9.5
+# ePlan Switch 1.9.6
 
-## Neu in Version 1.9.5
+ePlan Switch is a lightweight Windows tray application for quickly switching between and editing any number of power profiles. It can reduce power draw while idle and automatically return to the performance profile when real compute, server or game load appears.
 
-- **Speichern schließt den Konfigurationseditor nicht mehr:** Nach „Speichern“ und „Speichern und anwenden“ bleibt das Fenster geöffnet; geschlossen wird ausschließlich durch den Nutzer (Abbrechen, Esc oder Fensterschaltfläche).
-- **Sprachwechsel in Echtzeit:** Die Auswahl von Deutsch oder English im Dropdown stellt die Editor-Oberfläche sofort ohne Speichern um; ungespeicherte Änderungen, offene Reiter und Auswahlen bleiben erhalten. Dauerhaft übernommen wird die Sprache weiterhin mit „Speichern“ oder „Speichern und anwenden“.
-- **Einheitliche Symbole:** Die Profil-Tabs und Rollen-Badges im Editor verwenden exakt dieselbe Blatt-, Blitz- und Neutralpunkt-Geometrie wie das Taskleisten-Widget.
-- **Natives Widget ohne Drittanbieter:** Das Widget besteht ausschließlich aus eigenem .NET-8-WPF-Code und direkten Windows-API-Aufrufen. Frühere Drittanbieter-Hinweise, Upstream-Lizenzdateien und Referenznennungen wurden entfernt; es gibt keine Paketabhängigkeiten.
-- Konfigurationsschema 8, Energieprofile, Hotkey, Tray und Energieplan-Verhalten bleiben unverändert.
+[Deutsche Dokumentation](README.md) | [Version history](CHANGELOG_EN.md)
 
-## Neu in Version 1.9.4
+## Features
 
-- Die redundante Leiste **„Direkt zu“** wurde vollständig entfernt; die vorhandenen Hauptreiter und der jeweilige einzelne Scrollbereich bleiben alleinige Navigation.
-- Eigenständige Navigations-Callbacks, Zwischenspeicher, Übersetzungen und ausschließlich dafür bestehende Tests wurden entfernt.
-- Die feste Speichern-Leiste, der umgebrochene Hilfetext und die responsive Hauptaktion bleiben erhalten.
-- Dies ist ein gezielter Core-First-Rückbau ohne Änderung an Profilen, Hotkey, Tray, Konfigurationsschema oder Energieplan-Verhalten.
+- Global hotkey, default **Ctrl + F12**
+- Dynamic tray display of the currently active ePlan Switch profile
+- Any number of profiles with a selectable Windows power plan
+- Add, remove, rename and exclude profiles from hotkey switching
+- Processor minimum and maximum state
+- Processor boost mode
+- Core Parking: unchanged, custom or fully disabled
+- Energy/performance preference (EPP)
+- Cooling policy
+- Display, sleep and hibernation timers for AC and battery power
+- Automatic detection of CPU settings exposed by Windows
+- Optional second-efficiency-class support for compatible hybrid CPUs
+- German and English interface
+- Per-user Windows autostart
+- Power-plan manager for activation, removal and restoration
+- Automatic switching by user inactivity or system load
+- Optional native taskbar widget (separate .NET 8 WPF EXE) with profile switching, right-click menu and its own exit command
+- External `config.json`
 
-## Neu in Version 1.9.2
+## Quick start
 
-- Eine einzige Scrollfläche je Hauptreiter: kein konkurrierendes Mausrad-Scrolling der Netz-/Akku-Unterreiter mehr.
-- Prozesslisten geben am eigenen Scrollende das Mausrad an den Einstellungsreiter weiter.
-- Verbesserte native Windows-Oberfläche mit klaren Abschnittstiteln, responsiver Fenstergröße und jederzeit erreichbarer Aktionsleiste.
-- Sicherer Energieplan-Löschschutz gegen gespeicherte, geänderte und mehrdeutige Profilreferenzen.
-- Bei „Speichern und anwenden“ nur nach tatsächlich bestätigter Profilanwendung eine Erfolgsmeldung.
-- Neue Tastenkürzel: Strg+S (Speichern), Strg+Enter (ausgewähltes Profil anwenden), Esc (Schließen).
-- Versehentlich nach dem Schließen ausgeführte Tk-Fenster-Callbacks werden abgebrochen.
+1. Place `ePlan-Switch.exe` in its own folder and start it. On first start ePlan Switch creates `config.json` (schema 8) next to the EXE.
+2. Open the tray icon and choose **Edit configuration**.
+3. Create at least two profiles, for example a power-saving and a performance profile. Each profile selects a Windows power plan and defines which values ePlan Switch applies to it.
+4. Under **General → Automatic profile switching**, enable **By system load** and assign the power-saving and performance profiles. Thresholds, delays and process rules can be edited there.
+5. Apply with **Save** or **Save and apply selected profile**. The editor stays open; close it with **Cancel**, **Esc** or the window close button.
 
-## Neu in Version 1.9.3
+### Example: throttle an idle server and ramp up under game load
 
-Die native Windows-Oberfläche bleibt erhalten. Im langen Reiter **Allgemein**
-gibt es jetzt eine dauerhafte Abschnittsnavigation zu Start, Hotkey, Automatik,
-CPU und Popup. Sie nutzt ausschließlich den bereits vorhandenen Scrollbereich.
-Die Sprungziele bleiben auch bei aktivierter Lastautomatik und nach Reiterwechseln
-erreichbar. Hinweise zu Profilen werden nur im jeweiligen Profilreiter angezeigt.
+- Create a power-saving profile with a lower CPU maximum and the Windows power-saver plan.
+- Create a performance profile with the full CPU range and the Windows high-performance plan.
+- In **By system load** mode, assign both profiles and keep the default hysteresis values initially.
+- Add the Windows process names of the game server, for example `PalServer-Win64-Shipping.exe`, to **Load-sensitive processes**. A process that must switch up immediately regardless of its load belongs in **Processes that trigger immediately**.
+- Optionally enable the **taskbar widget** and select two profiles for leaf (power-saving profile) and bolt (performance profile).
 
-Der Einstellungsbereich schrumpft bei kompakten Fenstern; die Schaltflächen
-**Speichern**, **Speichern und anwenden** sowie **Abbrechen** bleiben erreichbar.
-Auch der Prozessauswahldialog orientiert seine Größe am Bildschirm.
+Without sufficient load, ePlan Switch returns to the power-saving profile after the configured low-load delay. A started but idle server or container therefore does not keep the performance profile active indefinitely.
 
-Bei hoher DPI-Skalierung werden Abschnittsbuttons in zwei Zeilen angeordnet,
-der Hilfetext umbrochen und die Hauptaktion kompakt beschriftet. Der Zustand der
-Installationen ist unabhängig vom hier dokumentierten Quellrelease zu prüfen.
+## Operation
 
-[English documentation](README_EN.md)
+- The global hotkey cycles through all profiles enabled for hotkey switching.
+- The tray menu shows the active profile and allows applying individual profiles directly, editing or reloading the configuration, and opening the program folder.
+- The configuration editor can switch between German and English immediately; unsaved changes are preserved. The language is persisted only with **Save** or **Save and apply selected profile**.
+- An optional native taskbar widget can appear beside the taskbar. Left-click switches between the two selected widget profiles; right-click offers profile switching, opening the program folder and **Exit widget**.
 
-Leichte Windows-Tray-Anwendung zum schnellen Wechseln und Bearbeiten beliebig vieler Energieprofile.
+## Automatic profile switching
 
-## Funktionen
+Under **General → Automatic profile switching**, three modes are available:
 
-- Globaler Hotkey, standardmäßig **Strg + F12**
-- Dynamische Tray-Anzeige des aktuell aktiven ePlan-Switch-Profils
-- Beliebig viele Profile mit frei wählbarem Windows-Energieplan
-- Profile hinzufügen, entfernen, umbenennen und vom Hotkey-Wechsel ausschließen
-- CPU-Minimum und CPU-Maximum
-- CPU-Boostmodus
-- Core Parking: unverändert, benutzerdefiniert oder vollständig deaktiviert
-- Energie-/Leistungspräferenz (EPP)
-- Kühlungsrichtlinie
-- Bildschirm-, Standby- und Ruhezustandszeiten für Netz- und Akkubetrieb
-- Automatische Erkennung der von Windows angebotenen CPU-Einstellungen
-- Optionale zweite Effizienzklasse für unterstützte Hybrid-CPUs
-- Deutsch und Englisch
-- Autostart für den aktuellen Windows-Benutzer
-- Energieplan-Verwaltung zum Aktivieren, Entfernen und Wiederherstellen von Standardplänen
-- Automatischer Wechsel nach Benutzer-Inaktivität oder Systemauslastung
-- Externe `config.json`
+1. **Disabled** – no automatic polling.
+2. **By user inactivity** – switches between an active and an idle profile.
+3. **By system load** – switches between a power-saving and a performance profile.
 
-## Neu in Version 1.9.1
+A manually selected profile is kept by default until the automatic state actually changes. Immediate process triggers intentionally take priority and may directly override the manual selection.
 
-- ePlan-Profilzustand und Windows-Energieplan sind intern getrennt. Mehrere ePlan-Profile dürfen denselben Windows-Plan verwenden.
-- Das zuletzt erfolgreich angewendete ePlan-Profil wird in einer kleinen Laufzeitdatei `state.json` gespeichert. Dadurch bleibt die Tray-Anzeige auch nach einem Neustart eindeutig.
-- Wird ein Windows-Energieplan im Reiter **Energiepläne** direkt aktiviert, wird der ePlan-Profilstatus bewusst auf „Unbekannt“ gesetzt.
-- Teilweise angewendete Profile werden im Tray als „teilweise angewendet“ markiert.
-- Wenn ein gespeicherter Plan nur noch über den Namen gefunden werden kann, wird der Fallback nur bei genau einem Treffer verwendet. Mehrdeutige Treffer werden abgelehnt.
-- Eine `config.json` aus einer neueren, noch nicht unterstützten Schema-Version wird nicht mehr überschrieben oder zurückgesetzt.
-- `validate_release.py` prüft vor dem EXE-Build Versions- und Schema-Konsistenz.
-- Die RDP- und `tscon`-Logik aus 1.9.0 bleibt unverändert erhalten.
+## Load-based profile switching
 
-## Automatischer Profilwechsel
+The load mode uses separate thresholds for switching up and switching back down. This hysteresis prevents frequent profile flapping.
 
-Unter **Allgemein → Automatischer Profilwechsel** stehen drei Modi zur Verfügung:
+Default values:
 
-1. **Deaktiviert** – keine automatische Prüfung.
-2. **Nach Benutzer-Inaktivität** – wechselt zwischen Nutzungs- und Idle-Profil.
-3. **Nach Systemauslastung** – wechselt zwischen Energiespar- und Leistungsprofil.
+- Performance profile above 35% total CPU load
+- Return below 15% CPU load
+- Monitored processes above 3% of total CPU capacity
+- Return below 1% monitored-process load
+- High load must persist for 15 seconds
+- Low load must persist for 120 seconds
+- Minimum hold time of 30 seconds after a switch
+- Polling every 3 seconds
 
-Eine manuelle Profilwahl bleibt standardmäßig erhalten, bis sich der automatische Zustand wirklich ändert. Sofort auslösende Prozesse haben bewusst Vorrang und können die manuelle Auswahl direkt überschreiben.
+All values are editable in the user interface.
 
-## Lastabhängiger Profilwechsel
+### Process rules
 
-Der Lastmodus verwendet getrennte Schwellwerte für das Hoch- und Zurückschalten. Dadurch entsteht eine Hysterese und das Programm wechselt nicht ständig zwischen zwei Profilen.
+Enter one pattern per line. `*` and `?` wildcards are supported and matching is case-insensitive.
 
-Standardwerte:
+#### Processes that trigger immediately
 
-- Leistungsprofil ab 35 % gesamter CPU-Auslastung
-- Zurück zum Energiesparprofil unter 15 % CPU-Auslastung
-- Überwachte Prozesse ab 3 % der gesamten CPU-Leistung
-- Zurück unter 1 % Prozesslast
-- Hohe Last muss 15 Sekunden anliegen
-- Niedrige Last muss 120 Sekunden anliegen
-- Nach einem Wechsel mindestens 30 Sekunden halten
-- Prüfung alle 3 Sekunden
+As soon as a matching process is detected, ePlan Switch switches directly to the performance profile on the next scan. This trigger is independent of CPU, monitored-process and GPU percentage thresholds. It also intentionally bypasses the high-load delay, minimum hold time and a manual profile selection.
 
-Die Werte können vollständig in der Oberfläche geändert werden.
+Processes are scanned every three seconds, so “immediate” means no later than the next scan.
 
-### Prozessregeln
+Remote Desktop is handled separately through Windows session management. An RDP session counts only while it is actively connected, unlocked and used within the configured time window. When the remote window is closed or the session is disconnected, Windows reports the session as disconnected and ePlan Switch no longer treats it as an immediate trigger. The same applies after the configured RDP idle time expires.
 
-In den Prozessfeldern wird ein Muster pro Zeile eingetragen. `*` und `?` können als Platzhalter verwendet werden. Die Groß-/Kleinschreibung spielt keine Rolle.
+The detection is compatible with `tscon <session ID> /dest:console`: after the session is transferred to the console, it is no longer treated as an active RDP connection. ePlan Switch never runs `tscon` itself. A separate `tscon` script should not be launched automatically for every new RDP connection, because that script would immediately transfer the new connection back to the console and can create a reconnect loop.
 
-#### Sofort auslösende Prozesse
+Do not place permanently running services in the immediate-trigger list unless they should keep the performance profile active at all times. Switching back after an immediate trigger ends still uses the configured low-load delay.
 
-Sobald ein passender Prozess erkannt wird, wechselt ePlan Switch beim nächsten Prüflauf direkt zum Leistungsprofil. Dieser Auslöser ist unabhängig von CPU-, Prozess- und GPU-Prozentwerten. Auch Hochlaufverzögerung, Mindesthaltezeit und eine manuelle Profilauswahl werden dabei bewusst übergangen.
+#### Choose running processes
 
-Die Prozessprüfung erfolgt alle drei Sekunden. „Sofort“ bedeutet daher spätestens beim nächsten Prüflauf.
+Each process field has a **Choose from running processes...** button. The dialog supports multiple selection and shows the process name, PID and executable path. Windows system processes are hidden by default and can be shown when needed. Only the executable name, such as `PalServer-Win64-Shipping.exe`, is added to the rule.
 
-Remote Desktop wird separat über die Windows-Sitzungsverwaltung erkannt. Eine RDP-Sitzung zählt nur, wenn sie aktiv verbunden, entsperrt und innerhalb des eingestellten Zeitfensters verwendet wurde. Wird das Remote-Fenster geschlossen oder die Sitzung getrennt, wechselt Windows den Sitzungsstatus auf getrennt und ePlan Switch behandelt sie nicht mehr als Sofort-Auslöser. Das gleiche gilt nach Ablauf der konfigurierten RDP-Inaktivitätszeit.
+#### Load-sensitive processes
 
-Die Erkennung ist mit `tscon <Sitzungs-ID> /dest:console` kompatibel: Nach der Übergabe an die Konsole wird die Sitzung nicht mehr als aktive RDP-Verbindung gewertet. ePlan Switch führt `tscon` selbst niemals aus. Ein separates `tscon`-Skript sollte nicht bei jeder neuen RDP-Verbindung automatisch gestartet werden, da dieses Skript die neue Verbindung sonst unmittelbar wieder an die Konsole übergeben und eine Verbindungsschleife verursachen kann.
+These processes trigger only when their combined CPU usage exceeds the configured threshold.
 
-Dauerhaft laufende Dienste sollten nicht in die Liste der Sofort-Auslöser eingetragen werden, da sie das Leistungsprofil sonst dauerhaft aktiv halten. Nach dem Ende eines Sofort-Auslösers erfolgt das Zurückschalten weiterhin mit der eingestellten Niedriglast-Verzögerung.
-
-#### Laufende Prozesse auswählen
-
-Neben jedem Prozessfeld befindet sich **Aus laufenden Prozessen auswählen...**. Der Dialog erlaubt eine Mehrfachauswahl und zeigt Prozessname, PID und Programmpfad. Windows-Systemprozesse sind standardmäßig ausgeblendet und können bei Bedarf eingeblendet werden. Übernommen wird nur der ausführbare Dateiname, beispielsweise `PalServer-Win64-Shipping.exe`.
-
-#### Lastabhängige Prozesse
-
-Diese Prozesse lösen nur aus, wenn ihre gemeinsame CPU-Auslastung den eingestellten Schwellwert überschreitet.
-
-Voreingestellt sind unter anderem:
+Defaults include:
 
 ```text
 PalServer-Win64-Shipping.exe
@@ -137,24 +111,24 @@ ffmpeg.exe
 sunshine.exe
 ```
 
-`sunshine.exe` wird bewusst lastabhängig geprüft, weil Sunshine häufig als dauerhaft laufender Dienst eingerichtet ist. Eine aktive Übertragung wird zusätzlich über NVIDIA-GPU-, Encoder- oder Decoderlast erkannt, sofern NVML verfügbar ist.
+`sunshine.exe` is deliberately load-sensitive because Sunshine is often installed as a continuously running service. Active streaming can also be detected through NVIDIA GPU, encoder or decoder utilization when NVML is available.
 
-#### Launcher und Elternprozesse
+#### Launchers and parent processes
 
-Bei diesen Mustern wird die Last des Launchers selbst ignoriert. Es zählen nur seine Unterprozesse.
+For these patterns, the launcher's own load is ignored. Only descendant processes are counted.
 
-Voreinstellung:
+Default:
 
 ```text
 DGSM*.exe
 dgsm*.exe
 ```
 
-Damit löst DGSM nicht allein den Wechsel aus. Ein von DGSM gestarteter dedizierter Gameserver kann das Leistungsprofil aktivieren, sobald dessen Unterprozess tatsächlich Last erzeugt. Falls der Launcher nach dem Start beendet wird, sollte der Name des dedizierten Servers zusätzlich unter **Lastabhängige Prozesse** eingetragen sein.
+This prevents DGSM itself from triggering the performance profile. A dedicated game server started by DGSM can trigger once its child process creates real load. If the launcher exits after starting the server, add the dedicated server executable to the **Load-sensitive processes** list as well.
 
-#### WSL, Docker und virtuelle Maschinen
+#### WSL, Docker and virtual machines
 
-Diese Prozesse werden ebenfalls nur bei messbarer CPU-Last berücksichtigt:
+The following processes are considered only when they produce measurable CPU load:
 
 ```text
 vmmem*
@@ -168,111 +142,117 @@ Docker Desktop.exe
 dockerd.exe
 ```
 
-Ein gestarteter, aber untätiger Container oder eine nur bereitstehende Webseite hält daher nicht automatisch das Leistungsprofil aktiv. Erzeugt ein Webdienst echte Rechenlast, wird diese über `vmmem`, WSL oder den Docker-Backend-Prozess erkannt.
+An idle container or a hosted website waiting for requests therefore does not keep the performance profile active. Actual compute load is detected through `vmmem`, WSL or Docker backend processes.
 
-Sehr leichte Webseiten benötigen häufig kein Leistungsprofil. Soll ein bestimmter Dienst unabhängig von seiner Last immer Leistung erhalten, kann sein Windows-Prozess unter **Sofort auslösende Prozesse** eingetragen werden.
+Very light websites often do not need the performance profile. A service that should always request performance can be added to **Processes that trigger immediately**.
 
-### NVIDIA-GPU
+### NVIDIA GPU
 
-Optional werden über die bereits mit dem NVIDIA-Treiber gelieferte NVML-Bibliothek folgende Werte geprüft:
+When enabled, ePlan Switch uses the NVML library included with the NVIDIA driver to read:
 
-- GPU-Auslastung
-- Video-Encoder-Auslastung
-- Video-Decoder-Auslastung
+- GPU utilization
+- video encoder utilization
+- video decoder utilization
 
-Es ist kein zusätzliches Python-Paket erforderlich. Ist NVML nicht verfügbar, läuft die Automatik ohne GPU-Werte weiter.
+No extra Python package is required. If NVML is unavailable, the automation continues without GPU metrics.
 
-## Ressourcenverbrauch
+## Resource usage
 
-Die Automatik wurde bewusst leichtgewichtig umgesetzt:
+The automation is intentionally lightweight:
 
-- kein zusätzlicher Windows-Dienst
-- kein Tastatur- oder Maus-Hook
-- keine Aufzeichnung von Eingaben
-- keine Abhängigkeit von `psutil`
-- CPU-Zeiten und Prozessbaum direkt über die Windows-API
-- Prozess- und Lastprüfung nur alle 3 Sekunden
-- im Idle-Profil eine Eingabeprüfung pro Sekunde für eine schnelle Rückkehr
-- bei deaktivierter Automatik keine Last- oder Idle-Abfrage
-- `powercfg` wird nur bei einem tatsächlichen Profilwechsel gestartet
+- no additional Windows service
+- no keyboard or mouse hooks
+- no input recording
+- no `psutil` dependency
+- CPU times and process trees are read directly through the Windows API
+- process and load polling only every 3 seconds
+- one idle-input check per second while the idle profile is active
+- no load or idle polling when automation is disabled
+- `powercfg` runs only when a profile actually changes
 
-## Profile verwalten
+## Profile management
 
-Ein ePlan-Profil ist **kein eigener Windows-Energieplan**. Es speichert die von ePlan Switch verwalteten Werte und schreibt sie beim Anwenden auf den im Profil ausgewählten Windows-Energieplan. Andere Windows-Planwerte, die ePlan Switch nicht verwaltet, bleiben bestehen. Deshalb dürfen mehrere ePlan-Profile denselben Windows-Energieplan verwenden.
+An ePlan profile is **not a separate Windows power plan**. It stores the values managed by ePlan Switch and writes them to the Windows power plan selected by the profile when applied. Windows plan settings not managed by ePlan Switch remain unchanged. Multiple ePlan profiles may therefore use the same Windows power plan.
 
-Jedes Profil besitzt einen eigenen Reiter.
+Each profile has its own tab.
 
-- **+** fügt ein neues Profil hinzu.
-- **Profil entfernen** entfernt nur das ePlan-Switch-Profil, nicht den Windows-Energieplan.
-- **Beim Hotkey-Wechsel verwenden** bestimmt, ob das Profil im normalen Zyklus enthalten ist.
-- Deaktivierte Profile bleiben bearbeitbar und können manuell angewendet werden.
+- **+** adds a new profile.
+- **Remove profile** removes only the ePlan Switch profile, not the Windows power plan.
+- **Include in hotkey switching** controls whether the profile is part of the normal cycle.
+- Disabled profiles remain editable and can still be applied manually.
 
-## CPU-Einstellungen
+## CPU settings
 
-### CPU-Leistungsbereich
+### Processor performance range
 
-CPU-Minimum und CPU-Maximum werden in Prozent angegeben. Ein Maximum unter 100 % kann den Boost begrenzen.
+Minimum and maximum values are percentages. A maximum below 100% may limit boost behavior.
 
 ### Core Parking
 
-- **Nicht verändern** – vorhandenen Windows-Wert beibehalten
-- **Benutzerdefiniert** – Minimum und Maximum festlegen
-- **Core Parking deaktivieren** – Minimum und Maximum auf 100 % setzen
+- **Do not change** – preserve the existing Windows value
+- **Custom** – configure minimum and maximum active-core percentages
+- **Disable Core Parking** – set both values to 100%
 
-### Energiepräferenz (EPP)
+### Energy preference (EPP)
 
-- `0` bevorzugt Leistung
-- `100` bevorzugt Energiesparen
+- `0` favors performance
+- `100` favors power saving
 
-### Hybrid-CPU-Unterstützung
+### Hybrid CPU support
 
-Zusätzliche Werte für eine zweite Effizienzklasse werden nur gesetzt, wenn Windows die entsprechenden Parameter anbietet. Nicht unterstützte Werte werden übersprungen und protokolliert.
+Second-efficiency-class values are applied only when Windows exposes the corresponding parameters. Unsupported optional values are skipped and logged.
 
-## Energieplan-Verwaltung
+## Power-plan manager
 
-Der Reiter **Energiepläne** kann:
+The **Power plans** tab can:
 
-- vorhandene Pläne aktivieren
-- nicht verwendete Pläne entfernen
-- fehlende Windows-Standardpläne wiederherstellen
+- activate installed plans
+- remove unused plans
+- restore missing Windows standard plans
 
-Aktive oder einem Profil zugeordnete Pläne sind vor dem Entfernen geschützt.
+Active plans and plans assigned to a profile are protected from removal.
 
-## Zeitwerte
+## Time values
 
-- `0` = Nie
-- leer oder `null` = vorhandenen Windows-Wert nicht verändern
-- positive Zahl = Minuten
+- `0` = Never
+- blank or `null` = keep the existing Windows value
+- positive number = minutes
 
-## EXE bauen
+## Installation and files
 
-Optional `logo.ico` oder `logo.png` in den Projektordner legen und anschließend `build.bat` in einer Kommandozeile ausführen. Voraussetzung ist Windows mit Python 3.12 und dem Python Launcher `py`; die Abhängigkeiten sind in `requirements.txt` exakt gepinnt und per SHA-256 gebunden. Für einen Offline-Build können `PIP_NO_INDEX=1` und `PIP_FIND_LINKS=<wheelhouse>` gesetzt werden.
-
-`build.bat` läuft unbeaufsichtigt, prüft die Release-Dateien und setzt für reproduzierbare Builds `PYTHONHASHSEED=0`, `SOURCE_DATE_EPOCH=1797379200` sowie `PYTHONDONTWRITEBYTECODE=1`.
-
-Ergebnis:
-
-```text
-dist\ePlan-Switch.exe
-```
-
-Zusätzlich werden Dokumentation und ein vorhandenes Logo nach `dist` kopiert. `build.bat` kopiert bewusst **keine** `config.json` nach `dist` und bricht ab, wenn bereits eine `dist\config.json` existiert, damit ein Build keine bestehende `dist\config.json` überschreibt oder löscht. Dieser Schutz gilt ausschließlich für `dist\config.json`; andere Dateien in `dist` (zum Beispiel `state.json`, Logs oder `config-fehlerhaft-*.json`) können beim Cleanup gelöscht werden. Für eine frische Installation legt ePlan Switch die Konfiguration beim ersten Start an; eine gewünschte `config.json` kann vor dem ersten Start manuell neben die EXE gelegt werden. `dist` ist kein Installer.
-
-Neben der EXE sollten mindestens liegen:
+The release ZIP is not an installer. Extract it into its own folder; at minimum these files are needed:
 
 ```text
 ePlan-Switch.exe
 config.json
 ```
 
-## Konfiguration und Migration
+`config.json` is created automatically on first start. For the optional taskbar widget, the `TaskbarWidget` folder containing `EPlanTaskbarWidget.exe` must sit next to the main EXE. The widget is disabled by default and requires the .NET 8 Windows Desktop runtime.
 
-Die aktuelle Konfiguration verwendet `schema_version: 8`. Ältere Konfigurationen werden automatisch migriert. Eine Konfiguration mit einer **neueren** Schema-Version wird abgelehnt und unverändert gelassen. Vor einer Aktualisierung empfiehlt sich trotzdem eine Sicherung der angepassten `config.json`.
+## Configuration and migration
 
-`state.json` enthält nur den zuletzt von ePlan Switch angewendeten Laufzeitzustand (Profil-ID, Windows-Plan-GUID und Anwendestatus). Die Datei wird automatisch erstellt und kann bei Bedarf gefahrlos gelöscht werden; dann zeigt ePlan Switch das aktive Profil zunächst als unbekannt an.
+The current configuration uses `schema_version: 8`. Older configurations are migrated automatically. A configuration using a **newer** schema version is rejected and left unchanged. Backing up a customized `config.json` before upgrading is still recommended.
 
-Fehler und übersprungene Einstellungen stehen in:
+`state.json` contains only the last runtime state applied by ePlan Switch (profile ID, Windows plan GUID, and apply status). It is created automatically and can be deleted safely; ePlan Switch will then report the active profile as unknown until a profile is applied again.
+
+Errors and skipped settings are written to:
 
 ```text
 energieplan-umschalter.log
 ```
+
+## Build the EXE
+
+Optionally place `logo.ico` or `logo.png` in the project directory, then run `build.bat` from a command prompt. Requirements are Windows with Python 3.12 and the `py` Python Launcher; dependencies are exactly pinned and SHA-256 bound in `requirements.txt`. For an offline build, set `PIP_NO_INDEX=1` and `PIP_FIND_LINKS=<wheelhouse>`.
+
+`build.bat` runs unattended, validates the release files and pins `PYTHONHASHSEED=0`, `SOURCE_DATE_EPOCH=1797379200` and `PYTHONDONTWRITEBYTECODE=1` for reproducible builds.
+
+Output:
+
+```text
+dist\ePlan-Switch.exe
+```
+
+Documentation, changelogs and an existing logo are copied to `dist` as well. `build.bat` deliberately does **not** copy `config.json` into `dist` and aborts if `dist\config.json` already exists, so a build cannot overwrite or delete an existing `dist\config.json`. This guard covers **only** `dist\config.json`; other files in `dist` (for example `state.json`, logs or `config-fehlerhaft-*.json`) may be deleted by the cleanup step. For a fresh installation ePlan Switch creates the configuration on first start; a desired `config.json` may be placed next to the EXE before first start. `dist` is not an installer.
+
+For a local start from the source tree, `start-python.bat` can be used instead.
