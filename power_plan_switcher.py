@@ -6,9 +6,11 @@ from functools import partial
 import hashlib
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -21,12 +23,12 @@ from typing import Any, Callable
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 import pystray
 
 
 APP_NAME = "ePlan Switch"
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.5"
 CONFIG_SCHEMA_VERSION = 8
 RUNTIME_STATE_SCHEMA_VERSION = 1
 CONFIG_FILE_NAME = "config.json"
@@ -35,7 +37,33 @@ LOG_FILE_NAME = "energieplan-umschalter.log"
 MUTEX_NAME = "Local\\Energieplan-Umschalter-6D7F0D5E"
 AUTOSTART_REGISTRY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "Energieplan-Umschalter"
-POWERCFG = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "powercfg.exe")
+WIDGET_AUTOSTART_NAME = "EPlanTaskbarWidget"
+WIDGET_SHUTDOWN_EVENT = r"Local\EPlanTaskbarWidget-Shutdown-566AC889"
+WIDGET_PROFILE_EVENTS = (
+    r"Local\EPlanTaskbarWidget-ProfileFirst-566AC889",
+    r"Local\EPlanTaskbarWidget-ProfileSecond-566AC889",
+)
+# Canonical vector geometry shared with widget/EPlanTaskbarWidget/WidgetWindow.cs.
+WIDGET_LEAF_ICON_GEOMETRY = (
+    "M2,16 C4,5 12,2 20,2 C20,10 16,19 7,20 C12,13 15,10 18,7 C11,9 7,13 2,16 Z"
+)
+WIDGET_BOLT_ICON_GEOMETRY = "M13,1 L4,12 H10 L8,21 L19,9 H13 Z"
+WIDGET_ROLE_COLORS = {"first": "#14B8A6", "second": "#F59E0B", "other": "#94A3B8"}
+def resolve_powercfg_path() -> str:
+    """Resolve powercfg from the canonical Windows system directory, not env overrides."""
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+        if 0 < length < len(buffer):
+            candidate = Path(buffer.value)
+            if candidate.is_absolute() and candidate.name.lower() in {"system32", "syswow64"}:
+                return str(candidate / "powercfg.exe")
+    except (AttributeError, OSError):
+        pass
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "powercfg.exe")
+
+
+POWERCFG = resolve_powercfg_path()
 
 BALANCED_GUID = "381b4222-f694-41f0-9685-ff5bb260df2e"
 POWER_SAVER_GUID = "a1841308-3541-4fab-bc81-f71556f20b4a"
@@ -138,6 +166,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "language_de": "Deutsch",
         "language_en": "English",
         "autostart": "Mit Windows automatisch starten",
+        "widget_section": "Taskleisten-Widget (optional)",
+        "widget_enabled": "Taskleisten-Widget aktivieren",
+        "widget_autostart": "Widget bei Windows-Anmeldung automatisch starten",
+        "widget_note": "Ohne Windows-Autostart erscheint das Widget nach einer erneuten Anmeldung nicht automatisch. Grau bedeutet: Ein anderes ePlan-Profil ist aktiv als die zwei hier ausgewählten.",
+        "widget_first_profile": "Blatt – erstes Profil",
+        "widget_second_profile": "Blitz – zweites Profil",
+        "widget_pair_invalid": "Bitte zwei unterschiedliche aktivierte Profile für das Widget auswählen.",
+        "widget_role_first": "Widget-Ziel: Blatt",
+        "widget_role_second": "Widget-Ziel: Blitz",
+        "widget_role_other": "Nicht im Widget (neutral)",
+        "widget_role_note": "Die Symbole gehören zur Widget-Auswahl, nicht zum Profiltyp. Übernehmen durch Speichern.",
+        "widget_hotkey_route": "Globaler Hotkey schaltet alle aktivierten Profile: {order}",
+        "widget_missing": "Widget-EXE fehlt: {path}. Bitte das Widget zuerst installieren.",
+        "widget_error": "Das Taskleisten-Widget konnte nicht geschaltet werden: {error}",
         "global_hotkey": "Globaler Hotkey",
         "key": "Taste",
         "ctrl": "Strg",
@@ -208,6 +250,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cancel": "Abbrechen",
         "save": "Speichern",
         "save_apply": "Speichern und ausgewähltes Profil anwenden",
+        "save_apply_compact": "Speichern + anwenden",
         "profile_name": "Profilname",
         "profile_enabled": "Beim Hotkey-Wechsel verwenden",
         "add_profile": "Neues Profil hinzufügen",
@@ -300,12 +343,16 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "plan_already_present": "Der Standardplan ist bereits vorhanden: {name}",
         "no_plans": "Windows hat keine lesbaren Energiepläne zurückgegeben.",
         "config_saved": "Konfiguration gespeichert.",
+        "config_saved_reload_failed": "Konfiguration gespeichert, aber die neuen Einstellungen sind noch nicht aktiv. Bitte den Fehler beheben und erneut laden.",
         "config_saved_applied": "Konfiguration gespeichert und Profil angewendet.",
+        "config_saved_apply_failed": "Die Konfiguration wurde gespeichert, aber das Profil konnte nicht angewendet werden. Bitte die Fehlermeldung pr\u00fcfen.",
+        "editor_help": "Hotkey, Energieprofile und automatischen Wechsel einstellen. Strg+S: Speichern | Strg+Enter: Anwenden | Esc: Schlie\u00dfen.",
         "select_profile_tab": "Wähle zuerst den Reiter eines Energieprofils aus.",
         "config_reloaded": "Konfiguration neu geladen",
         "ready": "{hotkey} bereit - v{version}",
         "profile_active": "Energieprofil: {name}",
         "profile_warning": "{name} aktiv - {count} Wert(e) konnten nicht gesetzt werden. Siehe Logdatei.",
+        "profile_state_persist_failed": "Die Energieeinstellungen können bereits geändert worden sein, aber die Profilzuordnung konnte nicht gespeichert werden ({error}). Beim nächsten Start ist das aktive ePlan-Profil unbekannt; bitte Einstellungen prüfen.",
         "error": "Fehler: {error}",
         "action_error": "Fehler bei '{action}': {error}",
         "toggle": "Umschalten ({hotkey})",
@@ -339,6 +386,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "backup": "Sicherung: {name}",
         "windows_only": "{app} unterstützt nur Windows.",
         "autostart_error": "Die Autostart-Einstellung konnte nicht geändert werden: {error}",
+        "autostart_foreign_warning": "Der Autostart-Eintrag gehört zu einer anderen ePlan-Switch-Installation ({path}) und wurde nicht verändert.",
+        "widget_autostart_foreign_warning": "Der Widget-Autostart-Eintrag gehört zu einer anderen ePlan-Switch-Installation ({path}) und wurde nicht verändert.",
+        "dynamic_schedule_failed": "Die automatische Profilumschaltung ist nicht aktiv: Es konnte kein neuer Prüftermin geplant werden ({error}). Ohne Prüftermin finden keine weiteren automatischen Profilwechsel statt.",
     },
     "en": {
         "app_config": "Configuration",
@@ -348,6 +398,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "language_de": "Deutsch",
         "language_en": "English",
         "autostart": "Start automatically with Windows",
+        "widget_section": "Taskbar widget (optional)",
+        "widget_enabled": "Enable taskbar widget",
+        "widget_autostart": "Start widget automatically at Windows sign-in",
+        "widget_note": "Without Windows autostart, the widget does not reopen on the next sign-in. Gray means an ePlan profile outside the two selected here is active.",
+        "widget_first_profile": "Leaf – first profile",
+        "widget_second_profile": "Bolt – second profile",
+        "widget_pair_invalid": "Choose two different enabled profiles for the widget.",
+        "widget_role_first": "Widget target: leaf",
+        "widget_role_second": "Widget target: bolt",
+        "widget_role_other": "Not in widget (neutral)",
+        "widget_role_note": "Symbols follow the selected widget slots, not profile types. Save to apply.",
+        "widget_hotkey_route": "Global hotkey cycles all enabled profiles: {order}",
+        "widget_missing": "Widget executable missing: {path}. Install the widget first.",
+        "widget_error": "Could not change taskbar widget: {error}",
         "global_hotkey": "Global hotkey",
         "key": "Key",
         "ctrl": "Ctrl",
@@ -418,6 +482,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cancel": "Cancel",
         "save": "Save",
         "save_apply": "Save and apply selected profile",
+        "save_apply_compact": "Save + apply",
         "profile_name": "Profile name",
         "profile_enabled": "Include in hotkey switching",
         "add_profile": "Add new profile",
@@ -510,12 +575,16 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "plan_already_present": "The standard plan is already installed: {name}",
         "no_plans": "Windows did not return any readable power plans.",
         "config_saved": "Configuration saved.",
+        "config_saved_reload_failed": "Configuration saved, but the new settings are not active. Resolve the error and reload.",
         "config_saved_applied": "Configuration saved and profile applied.",
+        "config_saved_apply_failed": "Configuration saved, but the profile could not be applied. Review the error and try again.",
+        "editor_help": "Configure hotkey, power profiles and automatic switching. Ctrl+S: Save | Ctrl+Enter: Apply | Esc: Close.",
         "select_profile_tab": "Select a power profile tab first.",
         "config_reloaded": "Configuration reloaded",
         "ready": "{hotkey} ready - v{version}",
         "profile_active": "Power profile: {name}",
         "profile_warning": "{name} active - {count} setting(s) could not be applied. See the log file.",
+        "profile_state_persist_failed": "Windows power settings may already have changed, but the active profile could not be saved ({error}). On the next start the active ePlan profile will be unknown; review the settings.",
         "error": "Error: {error}",
         "action_error": "Error during '{action}': {error}",
         "toggle": "Toggle ({hotkey})",
@@ -549,6 +618,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "backup": "Backup: {name}",
         "windows_only": "{app} supports Windows only.",
         "autostart_error": "The autostart setting could not be changed: {error}",
+        "autostart_foreign_warning": "The autostart entry belongs to another ePlan Switch installation ({path}) and was left unchanged.",
+        "widget_autostart_foreign_warning": "The widget autostart entry belongs to another ePlan Switch installation ({path}) and was left unchanged.",
+        "dynamic_schedule_failed": "Automatic profile switching is inactive: the next check could not be scheduled ({error}). Without a scheduled check, no further automatic profile switches will occur.",
     },
 }
 
@@ -557,6 +629,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "app": {
         "language": "de",
         "autostart": False,
+        "taskbar_widget": {"enabled": False, "autostart": False},
         "hotkey": {
             "key": "F12",
             "ctrl": True,
@@ -736,13 +809,28 @@ CONFIG_PATH = APP_DIR / CONFIG_FILE_NAME
 RUNTIME_STATE_PATH = APP_DIR / RUNTIME_STATE_FILE_NAME
 LOG_PATH = APP_DIR / LOG_FILE_NAME
 
+# Bound disk growth. The normal runtime has one logger owner in the ePlan
+# child process; 2 MB current + two 2 MB backups is a 6 MB upper bound.
 logging.basicConfig(
-    filename=LOG_PATH,
+    handlers=[RotatingFileHandler(
+        LOG_PATH, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
+    )],
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    encoding="utf-8",
 )
 LOGGER = logging.getLogger(APP_NAME)
+
+
+def log_event(event: str, **fields: Any) -> None:
+    """Write one bounded, single-line lifecycle event for machine-readable log evidence."""
+    safe_event = re.sub(r"\s+", " ", str(event)).strip()[:80] or "unnamed"
+    parts: list[str] = []
+    for key in sorted(fields):
+        text = re.sub(r"\s+", " ", str(fields[key])).strip()
+        if len(text) > 200:
+            text = text[:197] + "..."
+        parts.append(f"{key}={json.dumps(text, ensure_ascii=False)}")
+    LOGGER.info("event=%s%s", safe_event, (" " + " ".join(parts)) if parts else "")
 
 
 def language_from_config(config: dict[str, Any] | None) -> str:
@@ -794,10 +882,146 @@ def ordered_profile_ids(config: dict[str, Any], enabled_only: bool = False) -> l
     return order
 
 
+def widget_role_for_profile(profile_id: str, selected_ids: tuple[str, str], *, enabled: bool = True) -> str:
+    """Visual role belongs to widget slot, never to the profile name or plan GUID."""
+    if not enabled:
+        return "other"
+    if profile_id == selected_ids[0]:
+        return "first"
+    if profile_id == selected_ids[1] and selected_ids[0] != selected_ids[1]:
+        return "second"
+    return "other"
+
+
+def widget_icon_polygon(geometry: str, curve_steps: int = 16) -> list[tuple[float, float]]:
+    """Sample the absolute SVG path subset used by the widget vector icons."""
+    tokens = re.findall(r"[A-Za-z]|-?\d+(?:\.\d+)?", geometry)
+    points: list[tuple[float, float]] = []
+    current = (0.0, 0.0)
+    index = 0
+
+    def number() -> float:
+        nonlocal index
+        if index >= len(tokens):
+            raise ValueError("incomplete icon geometry")
+        value = float(tokens[index])
+        index += 1
+        return value
+
+    while index < len(tokens):
+        command = tokens[index]
+        index += 1
+        if command in ("M", "L"):
+            current = (number(), number())
+            points.append(current)
+        elif command == "H":
+            current = (number(), current[1])
+            points.append(current)
+        elif command == "C":
+            x0, y0 = current
+            x1, y1, x2, y2, x3, y3 = (number() for _ in range(6))
+            for step in range(1, curve_steps + 1):
+                t = step / curve_steps
+                u = 1.0 - t
+                points.append((
+                    u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3,
+                    u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3,
+                ))
+            current = (x3, y3)
+        elif command != "Z":
+            raise ValueError(f"unsupported icon path command: {command}")
+    return points
+
+
+def render_widget_role_icon(role: str, size: int = 20, supersample: int = 4) -> Image.Image:
+    """Render tab/badge icons with the same silhouette as the WPF widget."""
+    scale = size * supersample
+    canvas = Image.new("RGBA", (scale, scale), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    color = WIDGET_ROLE_COLORS.get(role, WIDGET_ROLE_COLORS["other"])
+    if role in ("first", "second"):
+        geometry = WIDGET_LEAF_ICON_GEOMETRY if role == "first" else WIDGET_BOLT_ICON_GEOMETRY
+        points = widget_icon_polygon(geometry)
+        min_x = min(x for x, _ in points)
+        max_x = max(x for x, _ in points)
+        min_y = min(y for _, y in points)
+        max_y = max(y for _, y in points)
+        # Match WidgetWindow.MakeIcon: an 18x20 box (Width=18, Height=20) with Uniform stretch.
+        box_width = max(size - 2.0, 1.0)
+        box_height = max(float(size), 1.0)
+        fit = min(box_width / (max_x - min_x), box_height / (max_y - min_y))
+        offset_x = (size - (max_x - min_x) * fit) / 2.0 - min_x * fit
+        offset_y = (size - (max_y - min_y) * fit) / 2.0 - min_y * fit
+        draw.polygon(
+            [((x * fit + offset_x) * supersample, (y * fit + offset_y) * supersample) for x, y in points],
+            fill=color,
+        )
+    else:
+        # Match the widget's 8x8 neutral dot on a 40-pixel-high surface.
+        inset = round(size * 0.4 * supersample)
+        outline = max(1, round(size * 0.05 * supersample))
+        draw.ellipse(
+            (inset, inset, scale - inset, scale - inset),
+            fill="#E2E8F0",
+            outline="#334155",
+            width=outline,
+        )
+    return canvas.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def widget_profile_pair(config: dict[str, Any]) -> tuple[str, str] | None:
+    """Resolve the widget's two profile IDs, independent of all other profiles.
+
+    Historical configs without an explicit pair use the first two enabled
+    profiles by configured order; never silently replace an invalid explicit
+    selection, as this could activate an unintended OS plan.
+    """
+    widget = config.get("app", {}).get("taskbar_widget", {})
+    chosen = widget.get("profile_ids") if isinstance(widget, dict) else None
+    if chosen is None:
+        ids = ordered_profile_ids(config, enabled_only=True)[:2]
+    elif isinstance(chosen, list):
+        ids = chosen
+    else:
+        return None
+    if len(ids) != 2 or not all(isinstance(i, str) for i in ids) or ids[0] == ids[1]:
+        return None
+    profiles = config.get("profiles", {})
+    if not isinstance(profiles, dict) or any(
+        i not in profiles or not isinstance(profiles[i], dict)
+        or profiles[i].get("enabled", True) is not True for i in ids
+    ):
+        return None
+    return ids[0], ids[1]
+
+
+def _config_int(value: Any, field: str) -> int:
+    """Accept integers and legacy integer strings, but never JSON booleans."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field}: expected an integer, not a boolean")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        return int(value.strip())
+    raise ValueError(f"{field}: expected an integer")
+
+
 def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Crash-safe replacement: write, flush, fsync, then atomically replace."""
+    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    try:
+        with open(temporary, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class UnsupportedConfigVersionError(ValueError):
@@ -854,11 +1078,15 @@ def save_runtime_state(
     write_json_atomic(RUNTIME_STATE_PATH, state)
 
 
-def clear_runtime_state() -> None:
+def clear_runtime_state(*, strict: bool = False) -> None:
     try:
         RUNTIME_STATE_PATH.unlink(missing_ok=True)
     except OSError:
         LOGGER.warning("Could not remove runtime state file", exc_info=True)
+        if strict:
+            # No plan/settings write may start while an obsolete identity
+            # could still be restored after a restart.
+            raise
 
 
 def migrate_config(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1011,8 +1239,30 @@ def validate_config(config: dict[str, Any]) -> None:
     for profile_id in profile_order:
         if str(profile_id) not in profiles:
             raise ValueError(translate(config, "invalid_profile_ref", profile=profile_id))
+    # A profile's enabled flag is authoritative boolean data, never a truthy string.
+    for profile_id, profile in profiles.items():
+        if not isinstance(profile, dict):
+            raise ValueError(f"Invalid profile: {profile_id}")
+        if not isinstance(profile.get("enabled", True), bool):
+            raise ValueError(f"{profile_id}.enabled must be true or false.")
     if not ordered_profile_ids(config, enabled_only=True):
         raise ValueError(translate(config, "at_least_one_enabled"))
+
+    widget = config.get("app", {}).get("taskbar_widget", {})
+    if not isinstance(widget, dict) or any(
+        not isinstance(widget.get(field, False), bool) for field in ("enabled", "autostart")
+    ):
+        raise ValueError("app.taskbar_widget enabled/autostart must be booleans.")
+    if widget.get("autostart", False) and not widget.get("enabled", False):
+        raise ValueError("Widget autostart requires widget enabled.")
+    if "profile_ids" in widget and (
+        not isinstance(widget["profile_ids"], list)
+        or len(widget["profile_ids"]) != 2
+        or not all(isinstance(i, str) for i in widget["profile_ids"])
+    ):
+        raise ValueError("Widget profile_ids must contain exactly two profile IDs.")
+    if widget.get("enabled", False) and widget_profile_pair(config) is None:
+        raise ValueError(translate(config, "widget_pair_invalid"))
 
     dynamic_switch = config.get("app", {}).get("dynamic_switch", {})
     if not isinstance(dynamic_switch, dict):
@@ -1032,8 +1282,8 @@ def validate_config(config: dict[str, Any]) -> None:
         if active_profile_id == idle_profile_id:
             raise ValueError(translate(config, "dynamic_same_profile"))
         try:
-            idle_minutes = int(idle_config.get("idle_minutes", 0))
-        except (TypeError, ValueError) as exc:
+            idle_minutes = _config_int(idle_config.get("idle_minutes", 0), "idle_minutes")
+        except ValueError as exc:
             raise ValueError(translate(config, "dynamic_idle_invalid")) from exc
         if idle_minutes < 1:
             raise ValueError(translate(config, "dynamic_idle_invalid"))
@@ -1054,16 +1304,16 @@ def validate_config(config: dict[str, Any]) -> None:
             ("gpu", "gpu_low_percent", "gpu_high_percent"),
         )
         for label, low_key, high_key in threshold_pairs:
-            low_value = int(load_config.get(low_key, 0))
-            high_value = int(load_config.get(high_key, 0))
+            low_value = _config_int(load_config.get(low_key, 0), low_key)
+            high_value = _config_int(load_config.get(high_key, 0), high_key)
             if not 0 <= low_value <= 100 or not 0 <= high_value <= 100:
                 raise ValueError(f"{low_key}/{high_key}: expected 0..100")
             if low_value > high_value:
                 raise ValueError(translate(config, "load_threshold_order", label=label))
         for key in ("high_delay_seconds", "low_delay_seconds", "minimum_hold_seconds"):
-            if int(load_config.get(key, 0)) < 0:
+            if _config_int(load_config.get(key, 0), key) < 0:
                 raise ValueError(f"{key}: expected >= 0")
-        rdp_idle_minutes = int(load_config.get("rdp_idle_minutes", 5))
+        rdp_idle_minutes = _config_int(load_config.get("rdp_idle_minutes", 5), "rdp_idle_minutes")
         if not 1 <= rdp_idle_minutes <= 1440:
             raise ValueError("rdp_idle_minutes: expected 1..1440")
         for key in ("always_process_patterns", "load_process_patterns", "launcher_process_patterns", "container_process_patterns"):
@@ -1085,11 +1335,13 @@ def validate_config(config: dict[str, Any]) -> None:
     for profile_id, profile in profiles.items():
         if not isinstance(profile, dict):
             raise ValueError(f"Invalid profile: {profile_id}")
-        profile["enabled"] = bool(profile.get("enabled", True))
-        for setting_name, value in profile.get("settings", {}).items():
+        raw_settings = profile.get("settings", {})
+        if not isinstance(raw_settings, dict):
+            raise ValueError(f"{profile_id}.settings must be an object")
+        for setting_name, value in raw_settings.items():
             if setting_name not in SETTING_DEFINITIONS or value is None or value == "":
                 continue
-            numeric = int(value)
+            numeric = _config_int(value, f"{profile_id}.{setting_name}")
             if "percent" in setting_name and not 0 <= numeric <= 100:
                 raise ValueError(f"{profile_id}.{setting_name}: expected 0..100")
             if "timeout" in setting_name and numeric < 0:
@@ -1099,16 +1351,24 @@ def validate_config(config: dict[str, Any]) -> None:
             if "cooling_policy" in setting_name and numeric not in (0, 1):
                 raise ValueError(f"{profile_id}.{setting_name}: expected 0, 1 or null")
 
-        settings = profile.get("settings", {})
+        settings = raw_settings
         for source in ("ac", "dc"):
             cpu_min = settings.get(f"processor_min_{source}_percent")
             cpu_max = settings.get(f"processor_max_{source}_percent")
-            if cpu_min is not None and cpu_max is not None and int(cpu_min) > int(cpu_max):
+            if (
+                cpu_min is not None and cpu_max is not None and cpu_min != "" and cpu_max != ""
+                and _config_int(cpu_min, f"{profile_id}.processor_min_{source}_percent")
+                > _config_int(cpu_max, f"{profile_id}.processor_max_{source}_percent")
+            ):
                 raise ValueError(translate(config, "invalid_cpu_range", profile=profile.get("display_name", profile_id), source=source.upper()))
 
             parking_min = settings.get(f"core_parking_min_{source}_percent")
             parking_max = settings.get(f"core_parking_max_{source}_percent")
-            if parking_min is not None and parking_max is not None and int(parking_min) > int(parking_max):
+            if (
+                parking_min is not None and parking_max is not None and parking_min != "" and parking_max != ""
+                and _config_int(parking_min, f"{profile_id}.core_parking_min_{source}_percent")
+                > _config_int(parking_max, f"{profile_id}.core_parking_max_{source}_percent")
+            ):
                 raise ValueError(translate(config, "invalid_parking_range", profile=profile.get("display_name", profile_id), source=source.upper()))
 
 def autostart_command() -> str:
@@ -1120,16 +1380,72 @@ def autostart_command() -> str:
     return f'"{runner}" "{Path(__file__).resolve()}"'
 
 
-def is_autostart_enabled() -> bool:
+def _read_run_entry(value_name: str) -> str | None:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REGISTRY_PATH, 0, winreg.KEY_READ) as key:
-            winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
-            return True
+            value, _ = winreg.QueryValueEx(key, value_name)
+            return str(value)
     except FileNotFoundError:
-        return False
+        return None
     except OSError:
         LOGGER.exception("Could not read autostart registry value")
+        raise  # Unknown is not the same as disabled.
+
+
+def autostart_entry() -> str | None:
+    """Return the raw HKCU Run command, or None when no entry exists."""
+    return _read_run_entry(AUTOSTART_VALUE_NAME)
+
+
+def _run_command_app_path(text: str | None) -> Path | None:
+    if not text:
+        return None
+    try:
+        parts = shlex.split(text, posix=False)
+    except ValueError:
+        return None
+    paths: list[Path] = []
+    for part in parts:
+        cleaned = part.strip().strip('"')
+        if not cleaned:
+            continue
+        try:
+            paths.append(Path(cleaned).expanduser().resolve())
+        except (OSError, ValueError):
+            continue
+    if not paths:
+        return None
+    if getattr(sys, "frozen", False):
+        return paths[0]
+    for path in reversed(paths):
+        if path.suffix.lower() == ".py":
+            return path
+    return paths[-1]
+
+
+def autostart_app_path(command: str | None = None) -> Path | None:
+    """Resolve the application path from a Run command without executing it."""
+    return _run_command_app_path(autostart_entry() if command is None else command)
+
+
+def _run_entry_is_foreign(path: Path | None, owned_dir: Path) -> bool:
+    return path is not None and path.parent != owned_dir and path.exists()
+
+
+def _run_entry_is_enabled(path: Path | None, owned_dir: Path) -> bool:
+    if path is None:
         return False
+    return path.parent == owned_dir or not path.exists()
+
+
+def autostart_entry_is_foreign() -> bool:
+    """True when another existing installation owns the Run entry."""
+    return _run_entry_is_foreign(autostart_app_path(), APP_DIR)
+
+
+def is_autostart_enabled() -> bool:
+    """True when this installation owns the entry or a stale path can be refreshed."""
+    return _run_entry_is_enabled(autostart_app_path(), APP_DIR)
 
 
 def set_autostart_enabled(enabled: bool) -> None:
@@ -1140,12 +1456,94 @@ def set_autostart_enabled(enabled: bool) -> None:
         winreg.KEY_SET_VALUE,
     ) as key:
         if enabled:
+            if autostart_entry_is_foreign():
+                raise OSError("Autostart entry belongs to another ePlan Switch installation.")
             winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, autostart_command())
         else:
+            if autostart_entry_is_foreign():
+                return
             try:
                 winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
             except FileNotFoundError:
                 pass
+
+
+def widget_executable_path() -> Path:
+    return APP_DIR / "TaskbarWidget" / "EPlanTaskbarWidget.exe"
+
+
+def widget_autostart_entry() -> str | None:
+    """Return the raw HKCU Run command for the optional widget."""
+    return _read_run_entry(WIDGET_AUTOSTART_NAME)
+
+
+def widget_autostart_app_path(command: str | None = None) -> Path | None:
+    """Resolve the widget path from its Run command without executing it."""
+    return _run_command_app_path(widget_autostart_entry() if command is None else command)
+
+
+def widget_autostart_path_is_stale() -> bool:
+    """True when the existing widget entry points to a missing executable outside this install."""
+    if widget_autostart_entry() is None:
+        return False
+    path = widget_autostart_app_path()
+    return path is not None and path.parent != widget_executable_path().parent and not path.exists()
+
+
+def widget_autostart_entry_is_foreign() -> bool:
+    """True when another existing installation owns the widget Run entry."""
+    return _run_entry_is_foreign(widget_autostart_app_path(), widget_executable_path().parent)
+
+
+def is_widget_autostart_enabled() -> bool:
+    """True when this installation owns the widget entry or a stale path can be refreshed."""
+    return _run_entry_is_enabled(widget_autostart_app_path(), widget_executable_path().parent)
+
+
+def set_widget_autostart_enabled(enabled: bool) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_REGISTRY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            if widget_autostart_entry_is_foreign():
+                raise OSError("Widget autostart entry belongs to another ePlan Switch installation.")
+            path = widget_executable_path()
+            if not path.is_file():
+                raise FileNotFoundError(f"Widget executable missing: {path}")
+            winreg.SetValueEx(key, WIDGET_AUTOSTART_NAME, 0, winreg.REG_SZ, f'"{path}"')
+        else:
+            if widget_autostart_entry_is_foreign():
+                return
+            try:
+                winreg.DeleteValue(key, WIDGET_AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def stop_widget() -> None:
+    """Request cooperative shutdown; never kill an unrelated process or modify ePlan."""
+    kernel32 = ctypes.windll.kernel32
+    open_event = kernel32.OpenEventW
+    open_event.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    open_event.restype = wintypes.HANDLE
+    handle = open_event(0x0002, False, WIDGET_SHUTDOWN_EVENT)  # EVENT_MODIFY_STATE
+    if not handle:
+        return  # Widget is not running.
+    try:
+        if not kernel32.SetEvent(handle):
+            raise ctypes.WinError()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def sync_widget_runtime(enabled: bool) -> None:
+    """ePlan is the canonical settings owner; the widget remains a read-only companion."""
+    if enabled:
+        path = widget_executable_path()
+        if not path.is_file():
+            raise FileNotFoundError(f"Widget executable missing: {path}")
+        # Widget's existing named mutex rejects duplicate instances.
+        subprocess.Popen([str(path)], cwd=str(path.parent), close_fds=True)
+    else:
+        stop_widget()
 
 
 def decode_windows_console_output(data: bytes) -> str:
@@ -1461,6 +1859,8 @@ class HotkeyThread(threading.Thread):
         self.action_queue = action_queue
         self.thread_id: int | None = None
         self._registered = False
+        self._stop_requested = threading.Event()
+        self._lifecycle_lock = threading.Lock()
 
     @staticmethod
     def modifiers_from_config(config: dict[str, Any]) -> int:
@@ -1494,13 +1894,22 @@ class HotkeyThread(threading.Thread):
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self.thread_id = kernel32.GetCurrentThreadId()
+        message = wintypes.MSG()
+        # Create the Win32 message queue before another thread can post WM_QUIT.
+        user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
+        if self._stop_requested.is_set():
+            return
         key_name = str(self.hotkey_config.get("key", "F12")).upper()
         virtual_key = VK_CODES.get(key_name)
         if virtual_key is None:
             self.action_queue.put(("hotkey_error", translate({"app": {"language": self.language}}, "hotkey_unknown", key=key_name)))
             return
         modifiers = self.modifiers_from_config(self.hotkey_config)
+        if self._stop_requested.is_set():
+            return
         if not user32.RegisterHotKey(None, 1, modifiers, virtual_key):
+            if self._stop_requested.is_set():
+                return
             error_code = ctypes.get_last_error()
             self.action_queue.put((
                 "hotkey_error",
@@ -1513,12 +1922,16 @@ class HotkeyThread(threading.Thread):
             ))
             return
         self._registered = True
-        self.action_queue.put(("hotkey_ready", self.display_name(self.hotkey_config, self.language)))
-        message = wintypes.MSG()
         try:
-            while True:
+            # Serialize ready-vs-stop: after stop() returns there can be no
+            # later readiness event for this hotkey generation.
+            with self._lifecycle_lock:
+                if self._stop_requested.is_set():
+                    return  # Registration finished after stop: unregister below.
+                self.action_queue.put(("hotkey_ready", self.display_name(self.hotkey_config, self.language)))
+            while not self._stop_requested.is_set():
                 result = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
-                if result in (0, -1):
+                if result in (0, -1) or self._stop_requested.is_set():
                     break
                 if message.message == WM_HOTKEY:
                     self.action_queue.put(("toggle", None))
@@ -1528,8 +1941,11 @@ class HotkeyThread(threading.Thread):
                 self._registered = False
 
     def stop(self) -> None:
-        if self.thread_id is not None:
-            ctypes.windll.user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
+        with self._lifecycle_lock:
+            self._stop_requested.set()
+        if self.thread_id is not None and self.is_alive():
+            if not ctypes.windll.user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0):
+                LOGGER.warning("Could not post WM_QUIT to hotkey thread %s; shutdown must be confirmed by join", self.thread_id)
 
 
 class ConfigEditor:
@@ -1543,6 +1959,7 @@ class ConfigEditor:
 
     def __init__(self, app: "PowerPlanSwitcherApp") -> None:
         self.app = app
+        self._ui_language = language_from_config(app.config)
         self.working_profiles: dict[str, dict[str, Any]] = deep_copy_json(app.config.get("profiles", {}))
         self.profile_order: list[str] = ordered_profile_ids(app.config)
         self.profile_tabs: dict[str, ttk.Frame] = {}
@@ -1551,11 +1968,20 @@ class ConfigEditor:
         self.plans_tab: ttk.Frame | None = None
         self.last_selected_profile_id: str | None = self.profile_order[0] if self.profile_order else None
         self._adding_profile = False
+        self._window_after_ids: list[str] = []
         self.window = tk.Toplevel(app.root)
         self.window.title(f"{APP_NAME} - {self.t('app_config')}")
-        self.window.geometry("1020x860")
-        self.window.minsize(900, 740)
+        screen_width = self.window.winfo_screenwidth()
+        screen_height = self.window.winfo_screenheight()
+        width = min(1020, max(640, screen_width - 90))
+        height = min(860, max(480, screen_height - 120))
+        self.window.geometry(f"{width}x{height}")
+        self.window.minsize(min(760, width), min(540, height))
         self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<MouseWheel>", self._route_mousewheel, add="+")
+        self.window.bind("<Control-s>", lambda _event: self.save() or "break")
+        self.window.bind("<Control-Return>", self._apply_selected_shortcut)
+        self.window.bind("<Escape>", lambda _event: self.close() or "break")
         self.variables: dict[str, tk.Variable] = {}
         self.profile_variables: dict[str, dict[str, tk.Variable]] = {}
         self.plan_values: dict[str, str] = {}
@@ -1565,10 +1991,23 @@ class ConfigEditor:
         self.standard_display_to_key: dict[str, str] = {}
         self.standard_combo: ttk.Combobox | None = None
         self.main_notebook: ttk.Notebook | None = None
+        self._help_label: ttk.Label | None = None
+        self._full_action_width: int = 0
+        self._footer_profile_note: ttk.Label | None = None
+        self._footer_time_note: ttk.Label | None = None
+        self._footer_separator: ttk.Separator | None = None
+        self.save_apply_button: ttk.Button | None = None
+        self.widget_profile_map: dict[str, str] = {}
+        self.widget_profile_combos: list[ttk.Combobox] = []
+        self.widget_role_labels: dict[str, ttk.Label] = {}
+        self.widget_role_images = self._create_widget_role_images()
+        self.widget_hotkey_note: ttk.Label | None = None
+        self.language_combo: ttk.Combobox | None = None
         self.dynamic_profile_map: dict[str, str] = {}
         self.dynamic_profile_combos: list[ttk.Combobox] = []
         self.dynamic_mode_map: dict[str, str] = {}
         self.dynamic_mode_combo: ttk.Combobox | None = None
+        self.dynamic_manual_override_check: ttk.Checkbutton | None = None
         self.dynamic_idle_frame: ttk.LabelFrame | None = None
         self.dynamic_load_frame: ttk.LabelFrame | None = None
         self.dynamic_idle_widgets: list[tk.Widget] = []
@@ -1579,7 +2018,11 @@ class ConfigEditor:
         self._show_window()
 
     def t(self, key: str, **values: Any) -> str:
-        return self.app.t(key, **values)
+        return self._ui_t(key, **values)
+
+    def _ui_t(self, key: str, **values: Any) -> str:
+        """Translate labels in the language the current widgets were built with."""
+        return translate({"app": {"language": self._ui_language}}, key, **values)
 
     def _show_window(self) -> None:
         self.window.update_idletasks()
@@ -1587,10 +2030,10 @@ class ConfigEditor:
         self.window.lift()
         try:
             self.window.attributes("-topmost", True)
-            self.window.after(250, self._disable_topmost)
+            self._window_after_ids.append(self.window.after(250, self._disable_topmost))
         except tk.TclError:
             LOGGER.exception("Could not foreground config editor")
-        self.window.after(50, self._focus_window)
+        self._window_after_ids.append(self.window.after(50, self._focus_window))
 
     def _disable_topmost(self) -> None:
         try:
@@ -1621,14 +2064,48 @@ class ConfigEditor:
             LOGGER.exception("Could not set editor icon")
 
     def _build_ui(self) -> None:
+        # Stay with the native Windows theme; improve hierarchy rather than redesigning it.
+        style = ttk.Style(self.window)
+        style.configure("TLabelframe.Label", font=("Segoe UI", 10, "bold"))
+        style.configure("TNotebook.Tab", padding=(9, 5))
+        style.configure("EditorPrimary.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 6))
+        style.configure("EditorAction.TButton", padding=(10, 6))
         outer = ttk.Frame(self.window, padding=12)
         outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text=self.t("app_config"), font=("Segoe UI", 15, "bold")).pack(anchor="w", pady=(0, 2))
+        self._help_label = ttk.Label(outer, text=self.t("editor_help"), wraplength=900, justify="left")
+        self._help_label.pack(anchor="w", pady=(0, 8))
+        self.window.unbind("<Configure>")
+        self.window.bind("<Configure>", self._fit_editor_chrome, add="+")
+        footer = ttk.Frame(outer)
+        footer.pack(side="bottom", fill="x")
+        self._footer_profile_note = ttk.Label(
+            footer, text=self.t("disabled_profile_note"), wraplength=880, justify="left"
+        )
+        self._footer_time_note = ttk.Label(
+            footer, text=self.t("time_note"), wraplength=880, justify="left"
+        )
+        self._footer_separator = ttk.Separator(footer, orient="horizontal")
+        self._footer_separator.pack(fill="x", pady=(4, 8))
+        buttons = ttk.Frame(footer)
+        buttons.pack(fill="x")
+        cancel_button = ttk.Button(buttons, text=self.t("cancel"), command=self.close, style="EditorAction.TButton")
+        cancel_button.pack(side="right")
+        save_button = ttk.Button(buttons, text=self.t("save"), command=self.save, style="EditorAction.TButton")
+        save_button.pack(side="right", padx=8)
+        self.save_apply_button = ttk.Button(
+            buttons, text=self.t("save_apply"), command=self.save_and_apply, style="EditorPrimary.TButton"
+        )
+        self.save_apply_button.pack(side="right")
+        self._full_action_width = (self.save_apply_button.winfo_reqwidth()
+                                   + save_button.winfo_reqwidth()
+                                   + cancel_button.winfo_reqwidth() + 56)
         notebook = ttk.Notebook(outer)
         self.main_notebook = notebook
         notebook.pack(fill="both", expand=True)
 
-        general_tab = self._create_scrollable_source_tab(notebook, self.t("general"))
-        self._build_general_tab(general_tab)
+        _, general_content = self._create_scrollable_source_tab(notebook, self.t("general"))
+        self._build_general_tab(general_content)
 
         for profile_id in self.profile_order:
             self._insert_profile_tab(profile_id)
@@ -1643,13 +2120,309 @@ class ConfigEditor:
 
         notebook.bind("<<NotebookTabChanged>>", self._on_main_tab_changed)
 
-        ttk.Label(outer, text=self.t("disabled_profile_note"), wraplength=880, justify="left").pack(fill="x", pady=(10, 2))
-        ttk.Label(outer, text=self.t("time_note"), wraplength=880, justify="left").pack(fill="x", pady=(2, 6))
-        buttons = ttk.Frame(outer)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text=self.t("cancel"), command=self.close).pack(side="right")
-        ttk.Button(buttons, text=self.t("save"), command=self.save).pack(side="right", padx=8)
-        ttk.Button(buttons, text=self.t("save_apply"), command=self.save_and_apply).pack(side="right")
+        self._update_save_apply_state()
+        self._update_contextual_notes()
+        self._refresh_widget_role_indicators()
+
+    def _rebuild_ui(
+        self,
+        selected_profile_id: str | None = None,
+        *,
+        reset_from_config: bool = True,
+        target_language: str | None = None,
+        form_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Rebuild the editor in place, either from config or from live form state."""
+        if reset_from_config:
+            self.working_profiles = deep_copy_json(self.app.config.get("profiles", {}))
+            self.profile_order = ordered_profile_ids(self.app.config)
+        self.profile_tabs = {}
+        self.profile_tab_ids = {}
+        self.plus_tab = None
+        self.plans_tab = None
+        self.last_selected_profile_id = (
+            selected_profile_id if selected_profile_id in self.profile_order
+            else (self.profile_order[0] if self.profile_order else None)
+        )
+        self._adding_profile = False
+        self.variables = {}
+        self.profile_variables = {}
+        self.plan_values = {}
+        self.plan_comboboxes = []
+        self.plan_tree = None
+        self.standard_var = tk.StringVar()
+        self.standard_display_to_key = {}
+        self.standard_combo = None
+        self.main_notebook = None
+        self._help_label = None
+        self._full_action_width = 0
+        self._footer_profile_note = None
+        self._footer_time_note = None
+        self._footer_separator = None
+        self.save_apply_button = None
+        self.widget_profile_map = {}
+        self.widget_profile_combos = []
+        self.widget_role_labels = {}
+        self.widget_role_images = self._create_widget_role_images()
+        self.widget_hotkey_note = None
+        self.language_combo = None
+        self.dynamic_profile_map = {}
+        self.dynamic_profile_combos = []
+        self.dynamic_mode_map = {}
+        self.dynamic_mode_combo = None
+        self.dynamic_manual_override_check = None
+        self.dynamic_idle_frame = None
+        self.dynamic_load_frame = None
+        self.dynamic_idle_widgets = []
+        self.dynamic_load_widgets = []
+        self.dynamic_text_widgets = {}
+        for child in self.window.winfo_children():
+            child.destroy()
+        self._ui_language = target_language or language_from_config(self.app.config)
+        self.window.title(f"{APP_NAME} - {self.t('app_config')}")
+        self._build_ui()
+        if form_state is not None:
+            self._restore_form_state(form_state, self._ui_language)
+        elif selected_profile_id in self.profile_tabs:
+            self.main_notebook.select(self.profile_tabs[selected_profile_id])
+        self.window.update_idletasks()
+
+    @staticmethod
+    def _language_display(language: str) -> str:
+        return "English" if language == "en" else "Deutsch"
+
+    @staticmethod
+    def _label_for_value(labels: dict[str, Any], value: Any, fallback: str) -> str:
+        return next((label for label, candidate in labels.items() if candidate == value), fallback)
+
+    def _selected_tab_state(self) -> tuple[str, str | None]:
+        if self.main_notebook is None:
+            return ("general", None)
+        selected = str(self.main_notebook.select())
+        profile_id = self.profile_tab_ids.get(selected)
+        if profile_id is not None:
+            return ("profile", profile_id)
+        if self.plans_tab is not None and selected == str(self.plans_tab):
+            return ("plans", None)
+        return ("general", None)
+
+    def _sync_working_profiles_from_form(self) -> None:
+        """Carry unsaved names and enabled flags into the working profile copies."""
+        for profile_id in self.profile_order:
+            variables = self.profile_variables.get(profile_id)
+            profile = self.working_profiles.get(profile_id)
+            if variables is None or profile is None:
+                continue
+            name_var = variables.get("display_name")
+            if name_var is not None:
+                profile["display_name"] = str(name_var.get()).strip() or profile_id
+            enabled_var = variables.get("enabled")
+            if enabled_var is not None:
+                profile["enabled"] = bool(enabled_var.get())
+
+    def _capture_form_state(self) -> dict[str, Any]:
+        self._sync_working_profiles_from_form()
+        general_maps: dict[str, dict[str, Any]] = {
+            "dynamic_switch.mode": self.dynamic_mode_map,
+            "dynamic_switch.idle.active_profile_id": self.dynamic_profile_map,
+            "dynamic_switch.idle.idle_profile_id": self.dynamic_profile_map,
+            "dynamic_switch.load.low_profile_id": self.dynamic_profile_map,
+            "dynamic_switch.load.high_profile_id": self.dynamic_profile_map,
+            "taskbar_widget.first": self.widget_profile_map,
+            "taskbar_widget.second": self.widget_profile_map,
+        }
+        general_values: dict[str, Any] = {}
+        general_choices: dict[str, Any] = {}
+        for key, variable in self.variables.items():
+            if key == "language_map":
+                continue
+            value = variable.get()
+            if key in general_maps:
+                fallback = "disabled" if key == "dynamic_switch.mode" else ""
+                general_choices[key] = general_maps[key].get(str(value), fallback)
+            else:
+                general_values[key] = value
+        old_boost = self._boost_labels()
+        old_cooling = self._cooling_labels()
+        old_parking = self._parking_labels()
+        profiles: dict[str, dict[str, Any]] = {}
+        for profile_id in self.profile_order:
+            variables = self.profile_variables.get(profile_id, {})
+            direct: dict[str, Any] = {}
+            choices: dict[str, Any] = {}
+            for key, variable in variables.items():
+                value = variable.get()
+                if key.startswith("processor_boost_mode_"):
+                    choices[key] = old_boost.get(str(value), 0)
+                elif key.startswith("cooling_policy_"):
+                    choices[key] = old_cooling.get(str(value))
+                elif key.startswith("core_parking_mode_"):
+                    choices[key] = old_parking.get(str(value), "unchanged")
+                elif key == "plan_selection":
+                    choices[key] = self.plan_values.get(str(value), "")
+                else:
+                    direct[key] = value
+            profiles[profile_id] = {"values": direct, "choices": choices}
+        return {
+            "selected_tab": self._selected_tab_state(),
+            "last_selected_profile_id": self.last_selected_profile_id,
+            "standard_key": self.standard_display_to_key.get(self.standard_var.get(), ""),
+            "general_values": general_values,
+            "general_choices": general_choices,
+            "texts": {
+                key: widget.get("1.0", "end-1c")
+                for key, widget in self.dynamic_text_widgets.items()
+            },
+            "profiles": profiles,
+        }
+
+    def _restore_form_state(self, state: dict[str, Any], language: str) -> None:
+        for key, value in state["general_values"].items():
+            if key == "language":
+                continue
+            variable = self.variables.get(key)
+            if variable is not None:
+                variable.set(value)
+        language_var = self.variables.get("language")
+        if language_var is not None:
+            language_var.set(self._language_display(language))
+        general_choices = state["general_choices"]
+        mode_var = self.variables.get("dynamic_switch.mode")
+        if mode_var is not None:
+            mode_var.set(self._label_for_value(
+                self.dynamic_mode_map,
+                general_choices.get("dynamic_switch.mode", "disabled"),
+                self.t("automatic_mode_disabled"),
+            ))
+        for key, value in general_choices.items():
+            if key == "dynamic_switch.mode":
+                continue
+            if key in (
+                "dynamic_switch.idle.active_profile_id",
+                "dynamic_switch.idle.idle_profile_id",
+                "dynamic_switch.load.low_profile_id",
+                "dynamic_switch.load.high_profile_id",
+            ):
+                mapping = self.dynamic_profile_map
+            elif key in ("taskbar_widget.first", "taskbar_widget.second"):
+                mapping = self.widget_profile_map
+            else:
+                continue
+            variable = self.variables.get(key)
+            label = next((name for name, candidate in mapping.items() if candidate == value), "")
+            if variable is not None and value and label:
+                variable.set(label)
+        self._update_dynamic_control_state()
+        for key, text in state["texts"].items():
+            widget = self.dynamic_text_widgets.get(key)
+            if widget is None:
+                continue
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
+            widget.configure(height=min(8, max(3, int(widget.index("end-1c").split(".")[0]) + 1)))
+        new_boost = self._boost_labels()
+        new_cooling = self._cooling_labels()
+        new_parking = self._parking_labels()
+        for profile_id in self.profile_order:
+            snapshot = state["profiles"].get(profile_id)
+            variables = self.profile_variables.get(profile_id, {})
+            if not snapshot:
+                continue
+            for key, value in snapshot["values"].items():
+                variable = variables.get(key)
+                if variable is not None:
+                    variable.set(value)
+            for key, value in snapshot["choices"].items():
+                variable = variables.get(key)
+                if variable is None:
+                    continue
+                if key == "plan_selection":
+                    label = next((display for display, guid in self.plan_values.items() if guid == value), "")
+                    if value and label:
+                        variable.set(label)
+                elif key.startswith("processor_boost_mode_"):
+                    variable.set(self._label_for_value(new_boost, value, self.t("boost_0")))
+                elif key.startswith("cooling_policy_"):
+                    variable.set(self._label_for_value(new_cooling, value, self.t("cool_none")))
+                elif key.startswith("core_parking_mode_"):
+                    variable.set(self._label_for_value(new_parking, value, self.t("parking_unchanged")))
+        standard_key = str(state.get("standard_key") or "")
+        if standard_key and self.standard_display_to_key:
+            label = next((display for display, key in self.standard_display_to_key.items() if key == standard_key), "")
+            if label:
+                self.standard_var.set(label)
+        tab_kind, profile_id = state["selected_tab"]
+        if tab_kind == "profile" and profile_id in self.profile_tabs:
+            self.main_notebook.select(self.profile_tabs[profile_id])
+        elif tab_kind == "plans" and self.plans_tab is not None:
+            self.main_notebook.select(self.plans_tab)
+        elif self.main_notebook is not None and self.main_notebook.tabs():
+            self.main_notebook.select(0)
+        self._update_save_apply_state()
+        self._update_contextual_notes()
+        self._refresh_widget_role_indicators()
+
+    def _on_language_selected(self, _event: Any = None) -> None:
+        variable = self.variables.get("language")
+        language_map = self.variables.get("language_map")
+        if variable is None or not isinstance(language_map, dict):
+            return
+        target = str(language_map.get(str(variable.get()), "de"))
+        if target == self._ui_language:
+            return
+        form_state = self._capture_form_state()
+        selected_profile_id = (
+            form_state["selected_tab"][1]
+            if form_state["selected_tab"][0] == "profile"
+            else form_state["last_selected_profile_id"]
+        )
+        self._rebuild_ui(
+            selected_profile_id,
+            reset_from_config=False,
+            target_language=target,
+            form_state=form_state,
+        )
+
+    @staticmethod
+    def _create_widget_role_images() -> dict[str, ImageTk.PhotoImage]:
+        return {
+            role: ImageTk.PhotoImage(render_widget_role_icon(role))
+            for role in ("first", "second", "other")
+        }
+
+    def _widget_selected_ids(self) -> tuple[str, str]:
+        return tuple(
+            self.widget_profile_map.get(str(self.variables[f"taskbar_widget.{slot}"].get()), "")
+            for slot in ("first", "second")
+        )
+
+    def _refresh_widget_role_indicators(self, *_args: Any) -> None:
+        if self.main_notebook is None or not self.widget_profile_map:
+            return
+        selected = self._widget_selected_ids()
+        for profile_id in self.profile_order:
+            fields = self.profile_variables.get(profile_id, {})
+            enabled = bool(fields["enabled"].get()) if fields else bool(
+                self.working_profiles[profile_id].get("enabled", True))
+            role = widget_role_for_profile(profile_id, selected, enabled=enabled)
+            tab = self.profile_tabs.get(profile_id)
+            if tab is not None:
+                self.main_notebook.tab(tab, image=self.widget_role_images[role], compound="left")
+            badge = self.widget_role_labels.get(profile_id)
+            if badge is not None:
+                badge.configure(image=self.widget_role_images[role],
+                                text="  " + self.t("widget_role_" + role))
+        if self.widget_hotkey_note is not None:
+            sequence = "  →  ".join(
+                str(self.profile_variables[i]["display_name"].get())
+                if i in self.profile_variables else str(self.working_profiles[i].get("display_name", i))
+                for i in self.profile_order
+                if i in self.working_profiles
+                and (bool(self.profile_variables[i]["enabled"].get())
+                     if i in self.profile_variables
+                     else bool(self.working_profiles[i].get("enabled", True)))
+            )
+            self.widget_hotkey_note.configure(text=self.t("widget_hotkey_route", order=sequence))
 
     def _profile_tab_title(self, profile_id: str) -> str:
         profile = self.working_profiles.get(profile_id, {})
@@ -1663,15 +2436,12 @@ class ConfigEditor:
     def _insert_profile_tab(self, profile_id: str) -> None:
         if self.main_notebook is None or profile_id not in self.working_profiles:
             return
-        tab = ttk.Frame(self.main_notebook, padding=14)
+        tab, content = self._create_scrollable_source_tab(
+            self.main_notebook, self._profile_tab_title(profile_id), before=self.plus_tab
+        )
         self.profile_tabs[profile_id] = tab
         self.profile_tab_ids[str(tab)] = profile_id
-        if self.plus_tab is not None:
-            plus_index = self.main_notebook.index(self.plus_tab)
-            self.main_notebook.insert(plus_index, tab, text=self._profile_tab_title(profile_id))
-        else:
-            self.main_notebook.add(tab, text=self._profile_tab_title(profile_id))
-        self._build_profile_tab(tab, profile_id, self.working_profiles[profile_id])
+        self._build_profile_tab(content, profile_id, self.working_profiles[profile_id])
 
     def _selected_profile_id(self) -> str | None:
         if self.main_notebook is None:
@@ -1682,6 +2452,8 @@ class ConfigEditor:
     def _on_main_tab_changed(self, _event: tk.Event[Any]) -> None:
         if self.main_notebook is None:
             return
+        self._update_save_apply_state()
+        self._update_contextual_notes()
         selected = self.main_notebook.select()
         profile_id = self.profile_tab_ids.get(str(selected))
         if profile_id is not None:
@@ -1689,7 +2461,75 @@ class ConfigEditor:
             return
         if self.plus_tab is not None and str(selected) == str(self.plus_tab) and not self._adding_profile:
             self._adding_profile = True
-            self.window.after_idle(self.add_profile)
+            self._window_after_ids.append(self.window.after_idle(self.add_profile))
+
+    def _update_contextual_notes(self) -> None:
+        """Show profile-specific explanations only where those settings exist."""
+        if self.main_notebook is None or self._footer_separator is None:
+            return
+        for label, spacing in (
+            (self._footer_profile_note, (10, 2)),
+            (self._footer_time_note, (2, 6)),
+        ):
+            if label is None:
+                continue
+            if self._selected_profile_id() is None:
+                label.pack_forget()
+            elif not label.winfo_manager():
+                label.pack(fill="x", pady=spacing, before=self._footer_separator)
+
+    def _update_save_apply_state(self) -> None:
+        if self.save_apply_button is not None:
+            self.save_apply_button.configure(
+                state="normal" if self._selected_profile_id() is not None else "disabled"
+            )
+
+    def _fit_editor_chrome(self, event: tk.Event[Any]) -> None:
+        """Wrap help and shorten the main action on compact/high-DPI windows."""
+        if event.widget is not self.window:
+            return
+        if self._help_label is not None:
+            width = max(240, event.width - 32)
+            if int(self._help_label.cget("wraplength")) != width:
+                self._help_label.configure(wraplength=width)
+        if self.save_apply_button is not None and self._full_action_width:
+            key = "save_apply_compact" if event.width < self._full_action_width else "save_apply"
+            label = self.t(key)
+            if self.save_apply_button.cget("text") != label:
+                self.save_apply_button.configure(text=label)
+
+    def _apply_selected_shortcut(self, _event: tk.Event[Any]) -> str:
+        if self._selected_profile_id() is not None:
+            self.save_and_apply()
+        return "break"
+
+    def _route_text_mousewheel(self, event: tk.Event[Any]) -> str | None:
+        """Scroll the page when a process-pattern editor is at its own boundary."""
+        first, last = event.widget.yview()
+        delta = int(getattr(event, "delta", 0))
+        if (delta > 0 and first <= 0.0) or (delta < 0 and last >= 1.0):
+            return self._route_mousewheel(event, allow_text=True) or "break"
+        return None  # Otherwise let the Text class scroll its own long content.
+
+    def _route_mousewheel(self, event: tk.Event[Any], *, allow_text: bool = False) -> str | None:
+        """Route the wheel to the single owning tab viewport, never globally."""
+        if isinstance(event.widget, (tk.Listbox, ttk.Treeview, ttk.Combobox, ttk.Spinbox)):
+            return None
+        if isinstance(event.widget, tk.Text) and not allow_text:
+            return None
+        widget: tk.Misc | None = event.widget
+        while widget is not None and widget is not self.window:
+            if isinstance(widget, tk.Canvas) and getattr(widget, "_eplan_viewport", False):
+                if widget.yview() != (0.0, 1.0):
+                    delta = int(getattr(event, "delta", 0))
+                    if not delta:
+                        return None
+                    step = (-1 if delta > 0 else 1) * max(1, abs(delta) // 120) * 3
+                    widget.yview_scroll(step, "units")
+                    return "break"
+                return None
+            widget = widget.master
+        return None
 
     def add_profile(self) -> None:
         try:
@@ -1707,6 +2547,7 @@ class ConfigEditor:
             self.working_profiles[profile_id] = profile
             self.profile_order.append(profile_id)
             self._insert_profile_tab(profile_id)
+            self._refresh_widget_profile_choices()
             self.last_selected_profile_id = profile_id
             if self.main_notebook is not None:
                 self.main_notebook.select(self.profile_tabs[profile_id])
@@ -1738,10 +2579,12 @@ class ConfigEditor:
                 combo_list.append(combo)
         self.plan_comboboxes = combo_list
         self.profile_variables.pop(profile_id, None)
+        self.widget_role_labels.pop(profile_id, None)
         self.working_profiles.pop(profile_id, None)
         self.profile_order = [item for item in self.profile_order if item != profile_id]
         self.last_selected_profile_id = self.profile_order[0] if self.profile_order else None
         self._refresh_dynamic_profile_choices()
+        self._refresh_widget_profile_choices()
         if self.main_notebook is not None and self.last_selected_profile_id is not None:
             self.main_notebook.select(self.profile_tabs[self.last_selected_profile_id])
 
@@ -1806,6 +2649,8 @@ class ConfigEditor:
             self._set_widget_enabled(widget, mode == "idle", readonly=isinstance(widget, ttk.Combobox))
         for widget in self.dynamic_load_widgets:
             self._set_widget_enabled(widget, mode == "load", readonly=isinstance(widget, ttk.Combobox))
+        if self.dynamic_manual_override_check is not None:
+            self.dynamic_manual_override_check.configure(state="normal" if mode != "disabled" else "disabled")
         if self.dynamic_idle_frame is not None:
             if mode == "idle":
                 self.dynamic_idle_frame.grid()
@@ -1824,8 +2669,12 @@ class ConfigEditor:
 
         dialog = tk.Toplevel(self.window)
         dialog.title(f"{APP_NAME} - {self.t('process_picker_title')}")
-        dialog.geometry("920x600")
-        dialog.minsize(720, 460)
+        screen_width = dialog.winfo_screenwidth()
+        screen_height = dialog.winfo_screenheight()
+        width = min(920, max(540, screen_width - 90))
+        height = min(600, max(380, screen_height - 120))
+        dialog.geometry(f"{width}x{height}")
+        dialog.minsize(min(720, width), min(460, height))
         dialog.transient(self.window)
         dialog.grab_set()
 
@@ -1929,19 +2778,25 @@ class ConfigEditor:
         config = self.app.config["app"]
         hotkey = config["hotkey"]
 
-        ttk.Label(parent, text=self.t("language"), font=("Segoe UI", 11, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 10))
+        language_heading = ttk.Label(parent, text=self.t("language"), font=("Segoe UI", 11, "bold"))
+        language_heading.grid(row=0, column=0, sticky="w", pady=(0, 10))
         language_display = {"Deutsch": "de", "English": "en"}
-        current_language = "English" if config.get("language") == "en" else "Deutsch"
+        current_language = self._language_display(self._ui_language)
         language_var = tk.StringVar(value=current_language)
         self.variables["language"] = language_var
-        ttk.Combobox(parent, textvariable=language_var, values=list(language_display.keys()), state="readonly", width=18).grid(row=0, column=1, sticky="w", pady=(0, 10))
+        self.language_combo = ttk.Combobox(
+            parent, textvariable=language_var, values=list(language_display.keys()), state="readonly", width=18
+        )
+        self.language_combo.grid(row=0, column=1, sticky="w", pady=(0, 10))
+        self.language_combo.bind("<<ComboboxSelected>>", self._on_language_selected)
         self.variables["language_map"] = language_display  # type: ignore[assignment]
 
         autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         self.variables["autostart"] = autostart_var
         ttk.Checkbutton(parent, text=self.t("autostart"), variable=autostart_var).grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 16))
 
-        ttk.Label(parent, text=self.t("global_hotkey"), font=("Segoe UI", 11, "bold")).grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 10))
+        hotkey_heading = ttk.Label(parent, text=self.t("global_hotkey"), font=("Segoe UI", 11, "bold"))
+        hotkey_heading.grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 10))
         ttk.Label(parent, text=self.t("key")).grid(row=3, column=0, sticky="w", padx=(0, 8))
         key_var = tk.StringVar(value=str(hotkey.get("key", "F12")).upper())
         self.variables["hotkey.key"] = key_var
@@ -1982,7 +2837,10 @@ class ConfigEditor:
 
         manual_override = tk.BooleanVar(value=bool(dynamic.get("manual_override_until_transition", True)))
         self.variables["dynamic_switch.manual_override_until_transition"] = manual_override
-        ttk.Checkbutton(dynamic_frame, text=self.t("manual_override"), variable=manual_override).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 10))
+        self.dynamic_manual_override_check = ttk.Checkbutton(
+            dynamic_frame, text=self.t("manual_override"), variable=manual_override
+        )
+        self.dynamic_manual_override_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 10))
 
         self.dynamic_profile_map = self._dynamic_profile_choices()
         reverse_profiles = {profile_id: display for display, profile_id in self.dynamic_profile_map.items()}
@@ -2104,10 +2962,17 @@ class ConfigEditor:
             label = ttk.Label(patterns_frame, text=self.t(label_key))
             label.grid(row=row, column=0, sticky="nw", padx=(0, 12), pady=4)
             self.dynamic_load_widgets.append(label)
-            editor = tk.Text(patterns_frame, height=3, width=48, wrap="none")
-            editor.grid(row=row, column=1, sticky="ew", pady=4)
             patterns = load_config.get(config_key, [])
+            editor = tk.Text(patterns_frame, height=min(8, max(3, len(patterns) + 1)), width=48, wrap="none")
+            editor.grid(row=row, column=1, sticky="ew", pady=4)
             editor.insert("1.0", "\n".join(str(item) for item in patterns if str(item).strip()))
+            editor.bind("<MouseWheel>", self._route_text_mousewheel)
+            editor.bind(
+                "<KeyRelease>",
+                lambda _event, widget=editor: widget.configure(
+                    height=min(8, max(3, int(widget.index("end-1c").split(".")[0]) + 1))
+                ),
+            )
             self.dynamic_text_widgets[config_key] = editor
             self.dynamic_load_widgets.append(editor)
             picker_button = ttk.Button(
@@ -2129,7 +2994,8 @@ class ConfigEditor:
         self.dynamic_load_widgets.append(load_note)
         self._update_dynamic_control_state()
 
-        ttk.Label(parent, text=self.t("cpu_compatibility"), font=("Segoe UI", 11, "bold")).grid(row=8, column=0, columnspan=4, sticky="w", pady=(20, 8))
+        cpu_heading = ttk.Label(parent, text=self.t("cpu_compatibility"), font=("Segoe UI", 11, "bold"))
+        cpu_heading.grid(row=8, column=0, columnspan=4, sticky="w", pady=(20, 8))
         cpu_info = self.app.cpu_info
         ttk.Label(parent, text=self.t("detected_cpu", name=cpu_info.get("name", "Unknown")), wraplength=850, justify="left").grid(row=9, column=0, columnspan=4, sticky="w", pady=2)
         ttk.Label(parent, text=self.t("cpu_details", vendor=cpu_info.get("vendor_family", cpu_info.get("vendor", "Unknown")), logical=cpu_info.get("logical_processors", 0), architecture=cpu_info.get("architecture", "Unknown")), wraplength=850, justify="left").grid(row=10, column=0, columnspan=4, sticky="w", pady=2)
@@ -2141,24 +3007,101 @@ class ConfigEditor:
         ttk.Label(parent, text=self.t("auto_class1_note"), wraplength=850, justify="left").grid(row=13, column=0, columnspan=4, sticky="w", pady=(0, 8))
 
         popup = config.get("popup", {})
-        ttk.Label(parent, text=self.t("popup"), font=("Segoe UI", 11, "bold")).grid(row=14, column=0, columnspan=4, sticky="w", pady=(20, 10))
+        popup_heading = ttk.Label(parent, text=self.t("popup"), font=("Segoe UI", 11, "bold"))
+        popup_heading.grid(row=14, column=0, columnspan=4, sticky="w", pady=(20, 10))
         popup_fields = [(self.t("visible_ms"), "hold_ms", 900), (self.t("fade_ms"), "fade_ms", 900), (self.t("width"), "width", 390), (self.t("height"), "height", 78)]
         for row, (label, key, default) in enumerate(popup_fields, start=15):
             ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=4)
             variable = tk.StringVar(value=str(popup.get(key, default)))
             self.variables[f"popup.{key}"] = variable
             ttk.Entry(parent, textvariable=variable, width=16).grid(row=row, column=1, sticky="w")
+        widget = config.get("taskbar_widget", {})
+        widget_frame = ttk.LabelFrame(parent, text=self.t("widget_section"), padding=10)
+        widget_frame.grid(row=19, column=0, columnspan=4, sticky="ew", pady=(18, 6))
+        widget_enabled = tk.BooleanVar(value=bool(widget.get("enabled", False)))
+        widget_autostart = tk.BooleanVar(value=bool(widget.get("autostart", False)))
+        self.variables["taskbar_widget.enabled"] = widget_enabled
+        self.variables["taskbar_widget.autostart"] = widget_autostart
+        ttk.Checkbutton(widget_frame, text=self.t("widget_enabled"), variable=widget_enabled).grid(
+            row=0, column=0, sticky="w", pady=3
+        )
+        widget_auto_check = ttk.Checkbutton(
+            widget_frame, text=self.t("widget_autostart"), variable=widget_autostart
+        )
+        widget_auto_check.grid(row=1, column=0, sticky="w", padx=(20, 0), pady=3)
+
+        def update_widget_checkbox(*_args: Any) -> None:
+            if not widget_enabled.get():
+                widget_autostart.set(False)
+            widget_auto_check.configure(state="normal" if widget_enabled.get() else "disabled")
+
+        widget_enabled.trace_add("write", update_widget_checkbox)
+        update_widget_checkbox()
+        # Map stable profile IDs to human-readable, unambiguous selectors.
+        self.widget_profile_map = {
+            f"{self.working_profiles[i].get('display_name', i)} [{i}]": i
+            for i in self.profile_order if i in self.working_profiles
+        }
+        pair = widget_profile_pair(self.app.config)
+        default_ids = pair or tuple(self.profile_order[:2])
+        for row, (field, title) in enumerate(
+            (("first", "widget_first_profile"), ("second", "widget_second_profile")), start=2
+        ):
+            ttk.Label(widget_frame, text=self.t(title)).grid(row=row, column=0, sticky="w", pady=3)
+            selected = default_ids[row - 2] if len(default_ids) > row - 2 else ""
+            label = next((name for name, pid in self.widget_profile_map.items() if pid == selected), "")
+            variable = tk.StringVar(value=label)
+            self.variables[f"taskbar_widget.{field}"] = variable
+            combo = ttk.Combobox(
+                widget_frame, textvariable=variable,
+                values=list(self.widget_profile_map), state="readonly", width=42
+            )
+            combo.grid(row=row, column=1, sticky="w", padx=(10, 0), pady=3)
+            self.widget_profile_combos.append(combo)
+            variable.trace_add("write", self._refresh_widget_role_indicators)
+        ttk.Label(widget_frame, text=self.t("widget_note"), wraplength=790, justify="left").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(6, 0)
+        )
+        ttk.Label(widget_frame, text=self.t("widget_role_note"), wraplength=790,
+                  justify="left").grid(row=5, column=0, columnspan=2, sticky="w", pady=3)
+        self.widget_hotkey_note = ttk.Label(widget_frame, wraplength=790, justify="left")
+        self.widget_hotkey_note.grid(row=6, column=0, columnspan=2, sticky="w", pady=3)
         parent.columnconfigure(1, weight=1)
 
+    def _refresh_widget_profile_choices(self) -> None:
+        if not self.widget_profile_combos:
+            return
+        old_map = self.widget_profile_map
+        chosen_ids = [
+            old_map.get(str(self.variables[f"taskbar_widget.{field}"].get()), "")
+            for field in ("first", "second")
+        ]
+        self.widget_profile_map = {
+            f"{self.working_profiles[i].get('display_name', i)} [{i}]": i
+            for i in self.profile_order if i in self.working_profiles
+        }
+        for index, field in enumerate(("first", "second")):
+            combo = self.widget_profile_combos[index]
+            combo.configure(values=list(self.widget_profile_map))
+            label = next(
+                (name for name, pid in self.widget_profile_map.items() if pid == chosen_ids[index]), ""
+            )
+            self.variables[f"taskbar_widget.{field}"].set(label)
+
     def _create_scrollable_source_tab(
-        self, notebook: ttk.Notebook, title: str
-    ) -> ttk.Frame:
+        self, notebook: ttk.Notebook, title: str, before: ttk.Frame | None = None
+    ) -> tuple[ttk.Frame, ttk.Frame]:
+        """One scrollable viewport per main tab; child AC/DC tabs don't scroll."""
         container = ttk.Frame(notebook)
-        notebook.add(container, text=title)
+        if before is None:
+            notebook.add(container, text=title)
+        else:
+            notebook.insert(notebook.index(before), container, text=title)
         container.rowconfigure(0, weight=1)
         container.columnconfigure(0, weight=1)
 
-        canvas = tk.Canvas(container, highlightthickness=0, borderwidth=0)
+        canvas = tk.Canvas(container, highlightthickness=0, borderwidth=0, takefocus=0)
+        canvas._eplan_viewport = True  # type: ignore[attr-defined]
         scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.grid(row=0, column=0, sticky="nsew")
@@ -2166,31 +3109,9 @@ class ConfigEditor:
 
         content = ttk.Frame(canvas, padding=12)
         window_id = canvas.create_window((0, 0), window=content, anchor="nw")
-
-        def update_scroll_region(_event: tk.Event[Any]) -> None:
-            canvas.configure(scrollregion=canvas.bbox("all"))
-
-        def fit_content_width(event: tk.Event[Any]) -> None:
-            canvas.itemconfigure(window_id, width=event.width)
-
-        def scroll_with_wheel(event: tk.Event[Any]) -> None:
-            delta = -1 if event.delta > 0 else 1
-            canvas.yview_scroll(delta * 3, "units")
-
-        def bind_mousewheel(_event: tk.Event[Any]) -> None:
-            canvas.bind_all("<MouseWheel>", scroll_with_wheel)
-
-        def unbind_mousewheel(_event: tk.Event[Any]) -> None:
-            canvas.unbind_all("<MouseWheel>")
-
-        content.bind("<Configure>", update_scroll_region)
-        canvas.bind("<Configure>", fit_content_width)
-        canvas.bind("<Enter>", bind_mousewheel)
-        canvas.bind("<Leave>", unbind_mousewheel)
-        content.bind("<Enter>", bind_mousewheel)
-        content.bind("<Leave>", unbind_mousewheel)
-        return content
-
+        content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
+        return container, content
 
     def _build_profile_tab(self, parent: ttk.Frame, profile_id: str, profile: dict[str, Any]) -> None:
         variables: dict[str, tk.Variable] = {}
@@ -2198,7 +3119,10 @@ class ConfigEditor:
 
         enabled_var = tk.BooleanVar(value=bool(profile.get("enabled", True)))
         variables["enabled"] = enabled_var
-        ttk.Checkbutton(parent, text=self.t("profile_enabled"), variable=enabled_var).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        ttk.Checkbutton(parent, text=self.t("profile_enabled"), variable=enabled_var).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        role_label = ttk.Label(parent, text=self.t("widget_role_other"), compound="left")
+        role_label.grid(row=0, column=1, columnspan=2, sticky="w", padx=(10, 4), pady=(0, 8))
+        self.widget_role_labels[profile_id] = role_label
         ttk.Button(parent, text=self.t("remove_profile"), command=partial(self.remove_profile, profile_id)).grid(row=0, column=3, sticky="e", pady=(0, 8))
 
         ttk.Label(parent, text=self.t("profile_name")).grid(row=1, column=0, sticky="w", pady=4)
@@ -2218,7 +3142,8 @@ class ConfigEditor:
         notebook = ttk.Notebook(parent)
         notebook.grid(row=3, column=0, columnspan=4, sticky="nsew", pady=(14, 0))
         for source, title_key in (("ac", "mains"), ("dc", "battery")):
-            tab = self._create_scrollable_source_tab(notebook, self.t(title_key))
+            tab = ttk.Frame(notebook, padding=12)
+            notebook.add(tab, text=self.t(title_key))
             self._build_source_settings(tab, variables, settings, source)
         parent.rowconfigure(3, weight=1)
         parent.columnconfigure(1, weight=1)
@@ -2240,26 +3165,29 @@ class ConfigEditor:
         def update_profile_choices(*_args: Any) -> None:
             update_profile_tab_title()
             self._refresh_dynamic_profile_choices()
+            self._refresh_widget_profile_choices()
 
         name_var.trace_add("write", update_profile_choices)
-        enabled_var.trace_add("write", update_profile_tab_title)
+        enabled_var.trace_add("write", lambda *_: (
+            update_profile_tab_title(), self._refresh_widget_role_indicators()
+        ))
         update_profile_tab_title()
 
     def _boost_labels(self) -> dict[str, int]:
-        return {self.t(f"boost_{value}"): value for value in BOOST_VALUES}
+        return {self._ui_t(f"boost_{value}"): value for value in BOOST_VALUES}
 
     def _cooling_labels(self) -> dict[str, int | None]:
         return {
-            self.t("cool_none"): None,
-            self.t("cool_0"): 0,
-            self.t("cool_1"): 1,
+            self._ui_t("cool_none"): None,
+            self._ui_t("cool_0"): 0,
+            self._ui_t("cool_1"): 1,
         }
 
     def _parking_labels(self) -> dict[str, str]:
         return {
-            self.t("parking_unchanged"): "unchanged",
-            self.t("parking_custom"): "custom",
-            self.t("parking_disabled"): "disabled",
+            self._ui_t("parking_unchanged"): "unchanged",
+            self._ui_t("parking_custom"): "custom",
+            self._ui_t("parking_disabled"): "disabled",
         }
 
     def _build_source_settings(
@@ -2493,7 +3421,7 @@ class ConfigEditor:
         values: list[str] = []
         selected_display = ""
         for scheme_key, scheme in STANDARD_SCHEMES.items():
-            name = scheme["names"].get(self.app.language, scheme["names"]["en"])
+            name = scheme["names"].get(self._ui_language, scheme["names"]["en"])
             present = standard_scheme_match(scheme_key, plans) is not None
             status = self.t("installed") if present else self.t("missing")
             display = f"{name} — {status}"
@@ -2553,18 +3481,42 @@ class ConfigEditor:
             messagebox.showerror(APP_NAME, str(exc), parent=self.window)
 
     def _profile_uses_guid(self, guid: str) -> bool:
+        """Never delete a plan referenced by saved OR unsaved profile selections."""
         plans = self.app.safe_list_power_plans(show_error=False)
+        if not plans:
+            return True  # Fail closed when Windows plans cannot be inspected.
+        guid = guid.lower()
+        # The editor's current plan choice may differ from the last saved config.
         for profile_id in self.profile_order:
-            try:
-                variables = self.profile_variables.get(profile_id, {})
-                selected = self.plan_values.get(str(variables.get("plan_selection").get())) if variables.get("plan_selection") is not None else None
-                if selected == guid:
+            variables = self.profile_variables.get(profile_id, {})
+            selection = variables.get("plan_selection")
+            if selection is not None and self.plan_values.get(str(selection.get()), "").lower() == guid:
+                return True
+        saved = self.app.config.get("profiles", {})
+        for profiles in (saved, self.working_profiles):
+            for profile in profiles.values():
+                if not isinstance(profile, dict):
                     return True
-                profile = self.working_profiles[profile_id]
-                if resolve_plan_guid(profile, plans, self.app.config) == guid:
+                plan_info = profile.get("plan", {})
+                if not isinstance(plan_info, dict):
                     return True
-            except Exception:
-                continue
+                configured_guid = str(plan_info.get("guid") or "").strip().lower()
+                if configured_guid == guid:
+                    return True
+                if configured_guid and any(plan["guid"] == configured_guid for plan in plans):
+                    continue  # An existing exact GUID takes precedence over names.
+                target = next((plan for plan in plans if plan["guid"] == guid), None)
+                if target is None:
+                    return True  # Do not delete when the target cannot be inspected.
+                aliases = plan_info.get("name_contains", [])
+                if not isinstance(aliases, list):
+                    return True
+                # Protect every plausible fallback, including ambiguous aliases.
+                if any(
+                    str(alias).strip().casefold() in target["name"].casefold()
+                    for alias in aliases if str(alias).strip()
+                ):
+                    return True
         return False
 
     def remove_selected_plan(self) -> None:
@@ -2582,6 +3534,11 @@ class ConfigEditor:
             )
             if not confirmed:
                 return
+            # Re-check after the confirmation dialog's nested event loop.
+            if get_active_plan_guid() == plan["guid"]:
+                raise ValueError(self.t("cannot_remove_active"))
+            if self._profile_uses_guid(plan["guid"]):
+                raise ValueError(self.t("cannot_remove_profile"))
             remove_power_plan(plan["guid"])
             self.app.show_popup(self.t("plan_removed", name=plan["name"]))
             self.refresh_plan_views()
@@ -2595,8 +3552,8 @@ class ConfigEditor:
             scheme_key = self.standard_display_to_key.get(display)
             if not scheme_key:
                 raise ValueError(self.t("select_standard"))
-            guid, created = restore_standard_scheme(scheme_key, self.app.language)
-            scheme_name = STANDARD_SCHEMES[scheme_key]["names"].get(self.app.language, display)
+            guid, created = restore_standard_scheme(scheme_key, self._ui_language)
+            scheme_name = STANDARD_SCHEMES[scheme_key]["names"].get(self._ui_language, display)
             message = self.t("plan_restored", name=scheme_name) if created else self.t("plan_already_present", name=scheme_name)
             self.app.show_popup(message)
             LOGGER.info("Standard plan %s resolved as %s, created=%s", scheme_key, guid, created)
@@ -2641,6 +3598,26 @@ class ConfigEditor:
             app_config["show_startup_popup"] = bool(self.variables["show_startup_popup"].get())
             app_config["apply_active_profile_on_start"] = bool(self.variables["apply_active_profile_on_start"].get())
             app_config["autostart"] = bool(self.variables["autostart"].get())
+            widget_enabled = bool(self.variables["taskbar_widget.enabled"].get())
+            widget_autostart = widget_enabled and bool(self.variables["taskbar_widget.autostart"].get())
+            chosen_ids = [
+                self.widget_profile_map.get(str(self.variables[f"taskbar_widget.{field}"].get()), "")
+                for field in ("first", "second")
+            ]
+            if widget_enabled and (
+                len(set(chosen_ids)) != 2 or any(
+                    i not in self.working_profiles
+                    or not bool(self.profile_variables[i]["enabled"].get())
+                    for i in chosen_ids
+                )
+            ):
+                raise ValueError(self.t("widget_pair_invalid"))
+            widget_settings: dict[str, Any] = {"enabled": widget_enabled, "autostart": widget_autostart}
+            if len(set(chosen_ids)) == 2 and all(i in self.working_profiles for i in chosen_ids):
+                widget_settings["profile_ids"] = chosen_ids
+            app_config["taskbar_widget"] = widget_settings
+            if widget_enabled and not widget_executable_path().is_file():
+                raise ValueError(self.t("widget_missing", path=widget_executable_path()))
 
             mode_display = str(self.variables["dynamic_switch.mode"].get())
             dynamic_mode = self.dynamic_mode_map.get(mode_display, "disabled")
@@ -2765,21 +3742,55 @@ class ConfigEditor:
                         settings[epp_key] = None
 
             validate_config(config)
-            try:
-                set_autostart_enabled(bool(app_config["autostart"]))
-            except OSError as exc:
-                raise RuntimeError(translate(config, "autostart_error", error=exc)) from exc
+            previous_autostart = is_autostart_enabled()
+            previous_widget_autostart = is_widget_autostart_enabled()
             write_json_atomic(CONFIG_PATH, config)
-            self.app.reload_config(show_confirmation=False)
+            try:
+                if bool(app_config["autostart"]) != previous_autostart:
+                    set_autostart_enabled(bool(app_config["autostart"]))
+                if widget_autostart != previous_widget_autostart:
+                    set_widget_autostart_enabled(widget_autostart)
+            except OSError as exc:
+                # JSON is committed, but the registry change failed (possibly
+                # after a partial write). Reconcile both existing stores.
+                try:
+                    set_autostart_enabled(previous_autostart)
+                except OSError:
+                    LOGGER.exception("Could not restore previous autostart registry value")
+                try:
+                    set_widget_autostart_enabled(previous_widget_autostart)
+                except OSError:
+                    LOGGER.exception("Could not restore previous widget autostart registry value")
+                try:
+                    write_json_atomic(CONFIG_PATH, self.app.config)
+                except OSError:
+                    LOGGER.exception("Could not restore previous config after autostart error")
+                raise RuntimeError(translate(config, "autostart_error", error=exc)) from exc
+            if self.app.reload_config(show_confirmation=False) is not True:
+                messagebox.showerror(APP_NAME, translate(config, "config_saved_reload_failed"), parent=self.window)
+                return
+
+            # The editor stays open across saves, so a language change must
+            # rebuild the widgets instead of leaving stale labels behind.
+            if self._ui_language != language_from_config(self.app.config):
+                self._rebuild_ui(selected_profile_id)
+
+            # Only after successful config reload do we start/stop the companion.
+            try:
+                sync_widget_runtime(widget_enabled)
+            except OSError as exc:
+                raise RuntimeError(self.t("widget_error", error=exc)) from exc
 
             if apply_selected:
                 if selected_profile_id is None or selected_profile_id not in self.app.config["profiles"]:
                     raise ValueError(self.app.t("select_profile_tab"))
-                self.app.apply_profile(selected_profile_id)
+                if not self.app.apply_profile(selected_profile_id):
+                    messagebox.showerror(APP_NAME, self.app.t("config_saved_apply_failed"), parent=self.window)
+                    return
                 messagebox.showinfo(APP_NAME, self.app.t("config_saved_applied"), parent=self.window)
             else:
                 messagebox.showinfo(APP_NAME, self.app.t("config_saved"), parent=self.window)
-            self.close()
+            # Saving keeps the editor open; the user closes it explicitly.
         except Exception as exc:
             LOGGER.exception("Could not save config")
             messagebox.showerror(APP_NAME, str(exc), parent=self.window)
@@ -2787,6 +3798,12 @@ class ConfigEditor:
     def close(self) -> None:
         try:
             if self.window.winfo_exists():
+                for callback_id in self._window_after_ids:
+                    try:
+                        self.window.after_cancel(callback_id)
+                    except tk.TclError:
+                        pass
+                self._window_after_ids.clear()
                 self.window.destroy()
         finally:
             self.app.config_editor = None
@@ -3318,6 +4335,7 @@ class PowerPlanSwitcherApp:
         self.config_editor: ConfigEditor | None = None
         self.hotkey_thread: HotkeyThread | None = None
         self.tray_icon: pystray.Icon | None = None
+        self._widget_command_events: list[int] = []
         self.popup: tk.Toplevel | None = None
         self.popup_after_ids: list[str] = []
         self.is_switching = False
@@ -3330,20 +4348,60 @@ class PowerPlanSwitcherApp:
         self.dynamic_last_transition: float = 0.0
         self.manual_override_pending: bool = False
         self.dynamic_after_id: str | None = None
+        self.action_after_id: str | None = None
         self.load_monitor = SystemLoadMonitor()
         self.cpu_info = detect_cpu_info()
         self.mutex_handle = create_mutex_or_exit(self.config)
 
         self.reload_config(show_confirmation=False, initial=True)
+        self._sync_widget_at_startup()
         self._restore_runtime_profile_state()
         self._start_tray_icon()
         self._start_hotkey()
-        self.root.after(ACTION_QUEUE_POLL_MS, self._process_action_queue)
+        self._start_widget_command_events()
+        self.action_after_id = self.root.after(ACTION_QUEUE_POLL_MS, self._process_action_queue)
         self._schedule_dynamic_check(750)
         if self.config["app"].get("apply_active_profile_on_start"):
             self._apply_active_profile_settings_only()
         if self.config["app"].get("show_startup_popup", True):
             self.root.after(250, self._show_ready_popup)
+
+    def _sync_widget_at_startup(self) -> None:
+        """Migrate legacy widget autostarts to explicit opt-in on actual launch."""
+        try:
+            widget = self.config["app"].get("taskbar_widget", {})
+            enabled = widget.get("enabled", False) is True
+            autostart = enabled and widget.get("autostart", False) is True
+            foreign_entry = widget_autostart_entry_is_foreign()
+            if foreign_entry:
+                foreign_path = str(widget_autostart_app_path() or "")
+                log_event("widget_autostart_foreign_entry", path=foreign_path)
+                if autostart:
+                    message = self.t("widget_autostart_foreign_warning", path=foreign_path)
+                    try:
+                        self.root.after(100, lambda message=message: messagebox.showwarning(APP_NAME, message))
+                    except tk.TclError:
+                        LOGGER.exception("Could not display foreign widget autostart warning")
+            elif autostart:
+                if not is_widget_autostart_enabled() or widget_autostart_path_is_stale():
+                    set_widget_autostart_enabled(True)  # Create or refresh path after a move.
+            elif is_widget_autostart_enabled():
+                set_widget_autostart_enabled(False)
+            if autostart:
+                sync_widget_runtime(True)
+            elif not enabled and not foreign_entry:
+                sync_widget_runtime(False)
+            # enabled=True, autostart=False: do not start the widget merely
+            # because ePlan itself started (often via its separate autostart).
+            # Leave an already manually launched widget running.
+            # A foreign widget entry also prevents stopping a foreign widget.
+        except Exception as exc:
+            LOGGER.exception("Could not synchronize optional taskbar widget at startup")
+            message = self.t("widget_error", error=exc)
+            try:
+                self.root.after(100, lambda message=message: messagebox.showwarning(APP_NAME, message))
+            except tk.TclError:
+                LOGGER.exception("Could not show widget startup warning")
 
     @property
     def language(self) -> str:
@@ -3388,34 +4446,41 @@ class PowerPlanSwitcherApp:
                 self.show_popup(self.t("error", error=exc), error=True)
             return []
 
-    def _restore_runtime_profile_state(self) -> None:
+    def _restore_runtime_profile_state(self, *, invalidate_persisted: bool = True) -> bool:
+        """Restore verified identity; defer destructive cleanup during reload."""
         self.last_applied_profile_id = None
         self.last_applied_plan_guid = None
         self.last_apply_status = None
         state = load_runtime_state()
         profile_id = str(state.get("active_profile_id") or "")
         plan_guid = str(state.get("windows_plan_guid") or "").lower()
-        if not profile_id or profile_id not in self.config.get("profiles", {}) or not plan_guid:
-            return
+        if not profile_id:
+            return False
+
+        def reject_stale_state() -> bool:
+            if invalidate_persisted:
+                clear_runtime_state()
+            return True
+
+        if profile_id not in self.config.get("profiles", {}) or not plan_guid:
+            return reject_stale_state()
         profile = self.config["profiles"][profile_id]
         try:
             plans = list_power_plans()
             if resolve_plan_guid(profile, plans, self.config) != plan_guid:
-                clear_runtime_state()
-                return
+                return reject_stale_state()
             if get_active_plan_guid() != plan_guid:
-                clear_runtime_state()
-                return
+                return reject_stale_state()
         except Exception:
             LOGGER.debug("Could not verify persisted runtime profile state", exc_info=True)
-            return
+            return False
         saved_fingerprint = str(state.get("profile_fingerprint") or "")
         if saved_fingerprint and saved_fingerprint != profile_runtime_fingerprint(profile, plan_guid, self.config):
-            clear_runtime_state()
-            return
+            return reject_stale_state()
         self.last_applied_profile_id = profile_id
         self.last_applied_plan_guid = plan_guid
         self.last_apply_status = str(state.get("apply_status") or "success")
+        return False
 
     def _persist_runtime_profile_state(self) -> None:
         if self.last_applied_profile_id and self.last_applied_plan_guid:
@@ -3466,16 +4531,18 @@ class PowerPlanSwitcherApp:
         text = f"{APP_NAME} - {self.t('active_profile_tray', name=self._active_profile_name())}"
         return text[:127]
 
-    def _update_tray_status(self, rebuild_menu: bool = True) -> None:
+    def _update_tray_status(self, rebuild_menu: bool = True) -> bool:
         if self.tray_icon is None:
-            return
+            return True
         try:
             self.tray_icon.title = self._tray_title()
             if rebuild_menu:
                 self.tray_icon.menu = self._create_tray_menu()
                 self.tray_icon.update_menu()
+            return True
         except Exception:
-            LOGGER.debug("Could not update tray status", exc_info=True)
+            LOGGER.exception("Could not update tray status")
+            return False
 
     def _start_tray_icon(self) -> None:
         self.tray_icon = pystray.Icon(APP_NAME, self._load_icon_image(), self._tray_title(), self._create_tray_menu())
@@ -3559,9 +4626,50 @@ class PowerPlanSwitcherApp:
         if self.hotkey_thread is not None:
             self.hotkey_thread.stop()
             self.hotkey_thread.join(timeout=1.0)
+            if self.hotkey_thread.is_alive():
+                raise RuntimeError("Previous hotkey thread is still running: replacement would leave competing global hotkey registrations.")
             self.hotkey_thread = None
 
+    def _start_widget_command_events(self) -> None:
+        """Two named auto-reset signals. Only ePlan resolves IDs and applies OS effects."""
+        if os.name != "nt":
+            return
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel.CreateEventW.restype = wintypes.HANDLE
+        handles: list[int] = []
+        try:
+            for name in WIDGET_PROFILE_EVENTS:
+                handle = kernel.CreateEventW(None, False, False, name)
+                if not handle:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                handles.append(int(handle))
+        except Exception:
+            for handle in handles:
+                kernel.CloseHandle(wintypes.HANDLE(handle))
+            raise
+        self._widget_command_events = handles
+
+    def _poll_widget_command_events(self) -> None:
+        handles = getattr(self, "_widget_command_events", [])
+        if not handles:
+            return
+        kernel = ctypes.windll.kernel32
+        for slot, handle in enumerate(handles):
+            if kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0:
+                continue
+            if not self.config.get("app", {}).get("taskbar_widget", {}).get("enabled", False):
+                continue
+            pair = widget_profile_pair(self.config)
+            if pair is None:
+                LOGGER.warning("Widget command ignored: invalid selected profile pair")
+                continue
+            # The existing action queue retains sole application ownership.
+            self.action_queue.put(("apply_profile", pair[slot]))
+
     def _process_action_queue(self) -> None:
+        self.action_after_id = None
+        self._poll_widget_command_events()
         try:
             while True:
                 action, payload = self.action_queue.get_nowait()
@@ -3591,7 +4699,17 @@ class PowerPlanSwitcherApp:
             pass
         try:
             if self.root.winfo_exists():
-                self.root.after(ACTION_QUEUE_POLL_MS, self._process_action_queue)
+                self.action_after_id = self.root.after(ACTION_QUEUE_POLL_MS, self._process_action_queue)
+        except tk.TclError:
+            self.action_after_id = None
+
+    def _cancel_action_queue(self) -> None:
+        after_id = getattr(self, "action_after_id", None)
+        self.action_after_id = None
+        if after_id is None:
+            return
+        try:
+            self.root.after_cancel(after_id)
         except tk.TclError:
             pass
 
@@ -3622,20 +4740,29 @@ class PowerPlanSwitcherApp:
             self._reset_dynamic_state()
             return
         try:
-            if self.root.winfo_exists():
-                self.dynamic_after_id = self.root.after(max(250, int(delay_ms)), self._check_dynamic_switch)
-        except tk.TclError:
+            if not self.root.winfo_exists():
+                raise tk.TclError("Tk root no longer exists")
+            self.dynamic_after_id = self.root.after(max(250, int(delay_ms)), self._check_dynamic_switch)
+            if not self.dynamic_after_id:
+                raise tk.TclError("Tk did not return a scheduled callback ID")
+        except tk.TclError as exc:
             self.dynamic_after_id = None
+            log_event("dynamic_scheduler_failed", error_type=type(exc).__name__)
+            # A successful reload must not claim that automation is running
+            # when the only periodic check could not be scheduled.
+            raise RuntimeError(self.t("dynamic_schedule_failed", error=exc)) from exc
 
     def _apply_dynamic_state(self, state: str, profile_id: str) -> bool:
         if profile_id not in self.config.get("profiles", {}):
             LOGGER.error("Automatic profile does not exist: %s", profile_id)
+            log_event("dynamic_transition", state=state, profile_id=profile_id, result="missing_profile")
             return False
         if self.apply_profile(profile_id, automatic=True):
             self.dynamic_state = state
             self.dynamic_candidate_state = None
             self.dynamic_candidate_since = None
             self.dynamic_last_transition = time.monotonic()
+            log_event("dynamic_transition", state=state, profile_id=profile_id, result="applied")
             return True
         return False
 
@@ -3756,44 +4883,144 @@ class PowerPlanSwitcherApp:
                 next_delay = self._check_idle_dynamic(dynamic)
             elif mode == "load":
                 next_delay = self._check_load_dynamic(dynamic)
-        except Exception:
+        except Exception as exc:
             LOGGER.exception("Automatic profile switching failed")
+            log_event("dynamic_check_failed", error_type=type(exc).__name__)
         finally:
             if self._dynamic_mode() != "disabled":
-                self._schedule_dynamic_check(next_delay)
-
-    def reload_config(self, show_confirmation: bool = True, initial: bool = False) -> None:
-        try:
-            self.config = load_or_create_config()
-            validate_config(self.config)
-            self.config["app"]["autostart"] = is_autostart_enabled()
-            if not initial:
-                self._restore_runtime_profile_state()
-            self._reset_dynamic_state()
-            self._cancel_dynamic_check()
-            if self.config["app"]["autostart"]:
                 try:
-                    # Refresh the command after an EXE rename or application move.
-                    set_autostart_enabled(True)
-                except OSError:
-                    LOGGER.exception("Could not refresh autostart command")
-            if not initial:
-                self._start_hotkey()
-                if self.tray_icon is not None:
-                    self._update_tray_status(rebuild_menu=True)
-                self._schedule_dynamic_check(250)
-            if show_confirmation:
-                self.show_popup(self.t("config_reloaded"))
+                    self._schedule_dynamic_check(next_delay)
+                except Exception as exc:
+                    LOGGER.exception("Automatic profile switching stopped: next check was not scheduled")
+                    try:
+                        messagebox.showerror(APP_NAME, str(exc))
+                    except Exception:
+                        LOGGER.exception("Could not display automatic switching failure")
+
+    def reload_config(self, show_confirmation: bool = True, initial: bool = False) -> bool:
+        """Report whether the new definition and its runtime consumers settled."""
+        previous_config = self.config
+        previous_profile_state = (
+            getattr(self, "last_applied_profile_id", None),
+            getattr(self, "last_applied_plan_guid", None),
+            getattr(self, "last_apply_status", None),
+        )
+        try:
+            loaded_config = load_or_create_config()
+            validate_config(loaded_config)
+            # A failed registry read must not masquerade as a disabled autostart.
+            # is_autostart_enabled() also rejects a Run entry owned by another
+            # existing installation, so startup cannot adopt it silently.
+            loaded_config["app"]["autostart"] = is_autostart_enabled()
         except UnsupportedConfigVersionError as exc:
+            log_event("config_reload_rejected", stage="prepare", initial=initial, error_type=type(exc).__name__)
             if initial:
                 raise
-            self.root.after(100, lambda: messagebox.showerror(APP_NAME, str(exc)))
+            if show_confirmation:
+                message = str(exc)
+                self.root.after(100, lambda: messagebox.showerror(APP_NAME, message))
+            return False
         except ValueError as exc:
-            self.config = deep_copy_json(DEFAULT_CONFIG)
-            self.root.after(100, lambda: messagebox.showwarning(APP_NAME, str(exc)))
+            LOGGER.warning("Configuration reload rejected; keeping active settings: %s", exc)
+            log_event("config_reload_rejected", stage="prepare", initial=initial, error_type=type(exc).__name__)
+            if initial:
+                # load_or_create_config already backs up corrupt files and
+                # writes the defaults; startup can still use those defaults.
+                self.config = deep_copy_json(DEFAULT_CONFIG)
+            if show_confirmation or initial:
+                message = str(exc)
+                self.root.after(100, lambda: messagebox.showwarning(APP_NAME, message))
+            return False
         except Exception as exc:
-            LOGGER.exception("Could not reload config")
-            self.root.after(100, lambda: messagebox.showerror(APP_NAME, str(exc)))
+            LOGGER.exception("Could not prepare configuration reload")
+            log_event("config_reload_rejected", stage="prepare", initial=initial, error_type=type(exc).__name__)
+            if initial:
+                raise
+            if show_confirmation:
+                message = str(exc)
+                self.root.after(100, lambda: messagebox.showerror(APP_NAME, message))
+            return False
+
+        try:
+            self.config = loaded_config
+            self._reset_dynamic_state()
+            self._cancel_dynamic_check()
+            if loaded_config["app"]["autostart"]:
+                try:
+                    set_autostart_enabled(True)  # Refresh path after an EXE move.
+                except OSError as exc:
+                    LOGGER.exception("Could not refresh autostart command")
+                    message = self.t("autostart_error", error=exc)
+                    if not initial:
+                        # An existing HKCU entry may still point to the old EXE.
+                        # Do not claim that the reloaded runtime fully settled.
+                        raise RuntimeError(message) from exc
+                    # Startup remains usable without a writable HKCU Run key,
+                    # but the missed refresh must be visible to the user.
+                    try:
+                        self.root.after(100, lambda message=message: messagebox.showwarning(APP_NAME, message))
+                    except tk.TclError:
+                        LOGGER.exception("Could not display autostart refresh warning")
+            if not initial:
+                self._start_hotkey()
+                self._schedule_dynamic_check(250)
+                # Do not destroy the prior, valid persisted identity before
+                # every fallible consumer has accepted the new definition.
+                stale_runtime_state = self._restore_runtime_profile_state(invalidate_persisted=False) is True
+                if self.tray_icon is not None and self._update_tray_status(rebuild_menu=True) is False:
+                    raise RuntimeError("Tray update failed during configuration reload.")
+                if stale_runtime_state:
+                    clear_runtime_state()
+            if initial and not loaded_config["app"]["autostart"]:
+                foreign_path = autostart_app_path()
+                if foreign_path is not None and foreign_path.parent != APP_DIR and foreign_path.exists():
+                    log_event("autostart_foreign_entry", path=str(foreign_path))
+                    message = self.t("autostart_foreign_warning", path=str(foreign_path))
+                    try:
+                        self.root.after(100, lambda message=message: messagebox.showwarning(APP_NAME, message))
+                    except tk.TclError:
+                        LOGGER.exception("Could not display foreign autostart warning")
+        except Exception as exc:
+            LOGGER.exception("Could not activate reloaded configuration")
+            log_event("config_reload_failed", stage="activate", initial=initial, error_type=type(exc).__name__)
+            self.config = previous_config
+            (
+                self.last_applied_profile_id,
+                self.last_applied_plan_guid,
+                self.last_apply_status,
+            ) = previous_profile_state
+            # Reuse the existing owners. A failed hotkey recovery must not
+            # prevent a best-effort rearm of the old automatic scheduler.
+            if not initial:
+                for name, recovery in (
+                    ("dynamic reset", self._reset_dynamic_state),
+                    ("dynamic cancel", self._cancel_dynamic_check),
+                    ("hotkey", self._start_hotkey),
+                    ("tray", lambda: self._update_tray_status(rebuild_menu=True) if self.tray_icon is not None else None),
+                    ("dynamic scheduler", lambda: self._schedule_dynamic_check(250)),
+                ):
+                    try:
+                        recovery()
+                    except Exception:
+                        LOGGER.exception("Could not restore %s after reload failure", name)
+            if initial:
+                raise
+            if show_confirmation:
+                message = str(exc)
+                try:
+                    self.root.after(100, lambda: messagebox.showerror(APP_NAME, message))
+                except tk.TclError:
+                    # Tk timer failures also affect deferred error reporting.
+                    messagebox.showerror(APP_NAME, message)
+            return False
+
+        if show_confirmation:
+            try:
+                self.show_popup(self.t("config_reloaded"))
+            except Exception:
+                LOGGER.exception("Could not show reload confirmation")
+        log_event("config_reloaded", initial=initial, dynamic_mode=self._dynamic_mode())
+        return True
 
     def open_config_editor(self) -> None:
         try:
@@ -3846,10 +5073,19 @@ class PowerPlanSwitcherApp:
         if self.is_switching:
             return False
         self.is_switching = True
+        identity_invalidated = False
         try:
             profile = self.config["profiles"][profile_id]
             plans = list_power_plans()
             plan_guid = resolve_plan_guid(profile, plans, self.config)
+            # Commit an unknown identity *before* any Windows effect: a later
+            # state.json write failure must never resurrect a different
+            # profile that shares this plan GUID.
+            clear_runtime_state(strict=True)
+            self.last_applied_profile_id = None
+            self.last_applied_plan_guid = None
+            self.last_apply_status = None
+            identity_invalidated = True
             warnings = apply_profile_settings(plan_guid, profile.get("settings", {}), self.config)
             run_powercfg(["/setactive", plan_guid])
             display_name = profile.get("display_name", profile_id)
@@ -3862,7 +5098,11 @@ class PowerPlanSwitcherApp:
             self.last_applied_profile_id = profile_id
             self.last_applied_plan_guid = plan_guid
             self.last_apply_status = apply_status
-            self._persist_runtime_profile_state()
+            try:
+                self._persist_runtime_profile_state()
+            except OSError as exc:
+                self.last_apply_status = "degraded"
+                raise RuntimeError(self.t("profile_state_persist_failed", error=exc)) from exc
             self._update_tray_status(rebuild_menu=True)
             dynamic = self.config.get("app", {}).get("dynamic_switch", {})
             if (
@@ -3872,15 +5112,39 @@ class PowerPlanSwitcherApp:
             ):
                 self.manual_override_pending = True
             LOGGER.info("Applied profile %s to plan %s", profile_id, plan_guid)
+            log_event(
+                "profile_applied",
+                profile_id=profile_id,
+                plan_guid=plan_guid,
+                status=apply_status,
+                automatic=automatic,
+            )
             return True
         except Exception as exc:
             LOGGER.exception("Could not apply profile %s", profile_id)
+            log_event(
+                "profile_apply_failed",
+                profile_id=profile_id,
+                automatic=automatic,
+                status=getattr(self, "last_apply_status", None) or "failed",
+                error_type=type(exc).__name__,
+            )
+            if identity_invalidated:
+                # Also covers powercfg /setactive and CPU-setting failures,
+                # not only failures persisting the already-applied profile.
+                # Best-effort presentation must not hide the original error.
+                try:
+                    if self._update_tray_status(rebuild_menu=True) is False:
+                        LOGGER.warning("Could not show updated profile status after failed application")
+                except Exception:
+                    LOGGER.exception("Tray refresh failed after profile application error")
             self.show_popup(self.t("error", error=exc), error=True)
             return False
         finally:
             self.is_switching = False
 
     def _apply_active_profile_settings_only(self) -> None:
+        identity_invalidated = False
         try:
             profile_id = self._detect_active_profile_id()
             active_guid = get_active_plan_guid()
@@ -3910,16 +5174,39 @@ class PowerPlanSwitcherApp:
             if not self.last_applied_plan_guid:
                 return
             profile = self.config["profiles"][profile_id]
+            # Startup reapply also changes OS settings: invalidate an old
+            # identity before side effects, as in apply_profile().
+            clear_runtime_state(strict=True)
+            self.last_applied_profile_id = None
+            self.last_applied_plan_guid = None
+            self.last_apply_status = None
+            identity_invalidated = True
             warnings = apply_profile_settings(
-                self.last_applied_plan_guid,
+                active_guid,
                 profile.get("settings", {}),
                 self.config,
             )
+            self.last_applied_profile_id = profile_id
+            self.last_applied_plan_guid = active_guid
             self.last_apply_status = "degraded" if warnings else "success"
-            self._persist_runtime_profile_state()
+            try:
+                self._persist_runtime_profile_state()
+            except OSError as exc:
+                self.last_apply_status = "degraded"
+                raise RuntimeError(self.t("profile_state_persist_failed", error=exc)) from exc
             self._update_tray_status(rebuild_menu=True)
-        except Exception:
+        except Exception as exc:
             LOGGER.exception("Could not reapply active profile settings")
+            if identity_invalidated:
+                try:
+                    if self._update_tray_status(rebuild_menu=True) is False:
+                        LOGGER.warning("Could not show updated profile status after startup reapply failure")
+                except Exception:
+                    LOGGER.exception("Tray refresh failed after startup reapply error")
+            try:
+                self.show_popup(self.t("error", error=exc), error=True)
+            except Exception:
+                LOGGER.exception("Could not report startup profile reapply failure")
 
     def show_popup(self, text: str, error: bool = False) -> None:
         self.close_popup()
@@ -3999,10 +5286,19 @@ class PowerPlanSwitcherApp:
             self.popup = None
 
     def exit_app(self) -> None:
+        self._cancel_action_queue()
         self._cancel_dynamic_check()
         self.load_monitor.nvml.shutdown()
-        self._stop_hotkey()
+        try:
+            self._stop_hotkey()
+        except RuntimeError:
+            # Do not prevent normal process exit when Windows cannot wake the
+            # daemon hotkey thread; reload instead rejects a replacement.
+            LOGGER.exception("Hotkey thread did not stop before application exit")
         self.close_popup()
+        for handle in getattr(self, "_widget_command_events", []):
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+        self._widget_command_events = []
         if self.tray_icon is not None:
             self.tray_icon.stop()
             self.tray_icon = None
@@ -4012,10 +5308,12 @@ class PowerPlanSwitcherApp:
             ctypes.windll.kernel32.CloseHandle(self.mutex_handle)
         except Exception:
             pass
+        log_event("app_exit")
         self.root.quit()
         self.root.destroy()
 
     def run(self) -> None:
+        log_event("app_started", version=APP_VERSION, schema=CONFIG_SCHEMA_VERSION)
         self.root.mainloop()
 
 
@@ -4031,6 +5329,7 @@ def main() -> int:
         return 0
     except Exception as exc:
         LOGGER.exception("Fatal application error")
+        log_event("app_fatal", error_type=type(exc).__name__)
         ctypes.windll.user32.MessageBoxW(None, str(exc), APP_NAME, 0x10)
         return 1
 
