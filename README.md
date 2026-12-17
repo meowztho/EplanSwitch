@@ -2,6 +2,19 @@
 
 ePlan Switch is a lightweight Windows tray application for quickly switching between and editing any number of power profiles. It can reduce power draw while idle and automatically return to the performance profile when real compute, server or game load appears.
 
+<img src="logo.png" alt="ePlan Switch logo" width="50%">
+
+
+ePlan Switch is a lightweight Windows tray application that switches between configurable power profiles manually or automatically based on user inactivity, system load, running processes, GPU activity, and Remote Desktop usage.
+
+A lightweight Windows tray application for quickly switching between and editing configurable Windows power profiles.
+
+ePlan Switch is a lightweight Windows tray application that switches
+between configurable power profiles manually or automatically based on
+user inactivity, system load, running processes, GPU activity, and
+Remote Desktop usage.
+
+
 [Version history](CHANGELOG_EN.md)
 
 ## Features
